@@ -251,3 +251,81 @@ func assertDecimalString(t *testing.T, got decimal.Decimal, want string) {
 		t.Fatalf("decimal = %s, want %s", got, want)
 	}
 }
+
+func TestCommitRankingsExpiryInvalidationReorgAndPrune(t *testing.T) {
+	ctx := context.Background()
+	repo := openRepo(t)
+	day := time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC)
+	valid := quote(tokenAA, "1", "1000", 100, day)
+	valid.ExpiresAfter = 110
+	commit := func(since, head time.Time, quotes []model.TokenQuote, activity []model.TokenActivity) {
+		t.Helper()
+		if err := repo.CommitRankings(ctx, model.RankingRefresh{
+			ChainID: 1, Since: since, Head: head, Quotes: quotes, Activity: activity,
+		}); err != nil {
+			t.Fatalf("CommitRankings(since %s) error = %v", since, err)
+		}
+	}
+	// A zero Since exercises the named nil parameter in the full-refresh DELETE.
+	commit(time.Time{}, day, []model.TokenQuote{valid}, []model.TokenActivity{activity(tokenAA, "10", 1, "1", "1")})
+	// A non-zero Since exercises the same DELETE with a timestamptz parameter.
+	commit(day.Add(-time.Hour), day.Add(5*time.Minute), []model.TokenQuote{valid},
+		[]model.TokenActivity{activity(tokenAA, "10", 1, "1", "1")})
+
+	invalid := quote(tokenAA, "0", "0", 100, day)
+	invalid.Invalid = true
+	invalid.ExpiresAfter = 110
+	invalid.RevisionHeight = 100
+	firstInvalidHead := day.Add(10 * time.Minute)
+	commit(firstInvalidHead.Add(-time.Hour), firstInvalidHead, []model.TokenQuote{invalid}, nil)
+	type rankingMark struct {
+		priceTime time.Time
+		height    int64
+		trades    int64
+		unpriced  bool
+	}
+	readMark := func() rankingMark {
+		t.Helper()
+		var mark rankingMark
+		if err := repo.db.WithContext(ctx).Raw(`SELECT price_time, price_height, trades_24h, price_usd IS NULL
+			FROM token_rankings WHERE chain_id = 1 AND token = ?`, tokenAA).
+			Row().Scan(&mark.priceTime, &mark.height, &mark.trades, &mark.unpriced); err != nil {
+			t.Fatalf("read ranking mark: %v", err)
+		}
+		return mark
+	}
+	first := readMark()
+	if first.height != 111 || !first.priceTime.Equal(firstInvalidHead) || !first.unpriced || first.trades != 0 {
+		t.Fatalf("first invalidation mark = %+v, want height 111 at %s", first, firstInvalidHead)
+	}
+	secondInvalidHead := day.Add(20 * time.Minute)
+	commit(secondInvalidHead.Add(-time.Hour), secondInvalidHead, []model.TokenQuote{invalid}, nil)
+	second := readMark()
+	if !second.priceTime.Equal(first.priceTime) || second.height != first.height {
+		t.Fatalf("repeated invalidation moved the anchor from %+v to %+v", first, second)
+	}
+
+	reorgWindow := time.Hour
+	recent, err := repo.RankedSince(ctx, 1, firstInvalidHead.Add(-reorgWindow))
+	if err != nil || len(recent) != 1 || recent[0] != tokenAA {
+		t.Fatalf("RankedSince(reorg window) = %v, %v", recent, err)
+	}
+	commit(firstInvalidHead.Add(-reorgWindow), day.Add(30*time.Minute), []model.TokenQuote{valid}, nil)
+	restored := readMark()
+	if restored.unpriced || restored.height != 100 || !restored.priceTime.Equal(day) {
+		t.Fatalf("restored ranking = %+v, want the valid height-100 price", restored)
+	}
+
+	reinvalidatedHead := day.Add(40 * time.Minute)
+	commit(reinvalidatedHead.Add(-time.Hour), reinvalidatedHead, []model.TokenQuote{invalid}, nil)
+	pruneHead := day.Add(2 * time.Hour)
+	commit(pruneHead.Add(-time.Hour), pruneHead, []model.TokenQuote{invalid}, nil)
+	var rows int
+	if err := repo.db.WithContext(ctx).Raw(`SELECT count(*) FROM token_rankings WHERE chain_id = 1 AND token = ?`, tokenAA).
+		Row().Scan(&rows); err != nil {
+		t.Fatalf("count pruned ranking: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("invalid idle ranking survived price_time < since: %+v", readMark())
+	}
+}

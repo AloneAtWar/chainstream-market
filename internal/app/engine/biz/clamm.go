@@ -81,7 +81,7 @@ func validateDepthBands(options *Options) error {
 func (processor *Processor) applySnapshots(height int64, block *streamv1.BlockEvent, changed map[string]struct{}) {
 	for _, snapshot := range block.GetTickSnapshots() {
 		id := normalize(snapshot.GetPoolId())
-		if id == "" {
+		if id == "" || processor.suppressUpstream(snapshot.GetProtocol(), height) {
 			continue
 		}
 		if snapshot.GetSnapshotHeight() < height-1 {
@@ -92,6 +92,9 @@ func (processor *Processor) applySnapshots(height int64, block *streamv1.BlockEv
 		record := model.CLAMMPool{
 			Protocol: snapshot.GetProtocol(), Fee: snapshot.GetFee(), SnapshotHeight: snapshot.GetSnapshotHeight(),
 			SqrtPriceX96: snapshot.GetSqrtPriceX96(), SwapDeltaHooks: snapshot.GetSwapDeltaHooks(),
+		}
+		if state, ok := processor.pools.get(id); ok {
+			record.Tokens = state.Tokens
 		}
 		next := make(map[int32]string, len(snapshot.GetTicks()))
 		for _, tick := range snapshot.GetTicks() {
@@ -115,11 +118,13 @@ func (processor *Processor) applySnapshots(height int64, block *streamv1.BlockEv
 			}
 		}
 		processor.clamm.set(height, id, record)
+		processor.indexCLAMM(id, record)
 		delete(processor.books, id)
 		if _, err := processor.book(id); err != nil {
-			record.Stale = true
-			processor.clamm.set(height, id, record)
-			processor.options.Logger.Warn("rejecting tick snapshot", "pool", id, "height", height, "error", err)
+			processor.markStale(height, id, record, err.Error())
+		}
+		if processor.liquidity.Mode == LiquidityShadow && snapshot.GetProtocol() == protocolUniswapV3 {
+			processor.enqueueRead(height, id, protocolUniswapV3, "shadow")
 		}
 		changed[id] = struct{}{}
 	}
@@ -135,7 +140,7 @@ func (processor *Processor) applyRange(height int64, trade *streamv1.Trade, chan
 	}
 	id := normalize(trade.GetPoolId())
 	record, ok := processor.clamm.get(id)
-	if !ok || record.Stale || height <= record.SnapshotHeight {
+	if !ok || record.Stale || height <= record.CoveredHeight() {
 		return
 	}
 	changed[id] = struct{}{}
@@ -165,7 +170,7 @@ func (processor *Processor) checkSwap(height int64, trade *streamv1.Trade, chang
 	}
 	id := normalize(trade.GetPoolId())
 	record, ok := processor.clamm.get(id)
-	if !ok || record.Stale || height <= record.SnapshotHeight {
+	if !ok || record.Stale || height <= record.CoveredHeight() {
 		return
 	}
 	changed[id] = struct{}{}
@@ -193,6 +198,13 @@ func (processor *Processor) checkSwap(height int64, trade *streamv1.Trade, chang
 func (processor *Processor) markStale(height int64, id string, record model.CLAMMPool, reason string) {
 	record.Stale = true
 	processor.clamm.set(height, id, record)
+	// Drop the reserves now. The next block does not settle a silent pool,
+	// and would otherwise price from the reserves this table no longer supports.
+	processor.clearDerived(height, id)
+	processor.dropPoolPrices(height, id)
+	if processor.activeAt(record.Protocol, height) {
+		processor.enqueueRead(height, id, record.Protocol, "stale")
+	}
 	processor.options.Logger.Warn("tick table stale until the next snapshot", "pool", id, "height", height, "reason", reason)
 }
 
@@ -270,35 +282,52 @@ func (processor *Processor) tableAmounts(id string, sqrtPriceX96 *big.Int) ([2]*
 // settleTables 对本块中 tick 表或价格变化的池子，按最新价格重新计算储备和价格带深度。
 func (processor *Processor) settleTables(height int64, changed map[string]struct{}, touched map[string]struct{}) {
 	for _, id := range slices.Sorted(maps.Keys(changed)) {
+		record, seeded := processor.clamm.get(id)
 		state, exists := processor.pools.get(id)
 		if !exists {
-			continue
+			if !seeded || record.Tokens[0] == "" || record.Tokens[1] == "" {
+				continue
+			}
+			state.Tokens = record.Tokens
 		}
 		next := state
 		next.HasReserves, next.Reserves = false, [2]decimal.Decimal{}
 		next.HasDepth, next.Depth = false, [2]decimal.Decimal{}
-		if record, ok := processor.clamm.get(id); ok && record.Usable() {
-			processor.fillFromTable(id, record, &next)
+		if seeded && record.Usable() {
+			if _, err := processor.book(id); err != nil {
+				processor.markStale(height, id, record, err.Error())
+			} else {
+				processor.fillFromTable(height, id, record, &next)
+			}
 		}
-		processor.setPool(height, id, next, true, touched)
+		processor.setPool(height, id, next, exists, touched)
+		processor.indexCLAMM(id, record)
 	}
 }
 
-func (processor *Processor) fillFromTable(id string, record model.CLAMMPool, next *pool) {
+func (processor *Processor) fillFromTable(height int64, id string, record model.CLAMMPool, next *pool) {
 	d0, ok0 := processor.decimals.get(next.Tokens[0])
 	d1, ok1 := processor.decimals.get(next.Tokens[1])
-	price, okPrice := new(big.Int).SetString(record.SqrtPriceX96, 10)
-	book, err := processor.book(id)
-	if !ok0 || !ok1 || !okPrice || err != nil {
+	if !ok0 || !ok1 {
 		return
 	}
-	amounts, ok := book.amounts(price)
+	sqrtPrice, price, okPrice := concentratedPrice(record.SqrtPriceX96, d0, d1)
+	// A snapshot read above this block carries a future price. Keep the swap
+	// price this block already observed.
+	if okPrice && record.CoveredHeight() <= height {
+		next.Price, next.HasPrice = price, true
+	}
+	book, err := processor.book(id)
+	if !okPrice || err != nil {
+		return
+	}
+	amounts, ok := book.amounts(sqrtPrice)
 	if !ok {
 		return
 	}
 	next.Reserves = [2]decimal.Decimal{decimal.NewFromBigInt(amounts[0], -int32(d0)), decimal.NewFromBigInt(amounts[1], -int32(d1))}
 	next.HasReserves = true
-	depth0, depth1, err := clamm.DepthWithin(book.distribution, price, processor.depthBPS(record.Fee))
+	depth0, depth1, err := clamm.DepthWithin(book.distribution, sqrtPrice, processor.depthBPS(record.Fee))
 	if err != nil {
 		return
 	}

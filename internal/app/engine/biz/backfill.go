@@ -194,7 +194,13 @@ func (processor *Processor) priceAt(series map[string][]model.PricePoint, token 
 	points := series[token]
 	index := sort.Search(len(points), func(index int) bool { return points[index].Height > height })
 	if index > 0 {
-		return points[index-1].USD, points[index-1].Hops, true
+		point := points[index-1]
+		// The latest row at or below height is the price. An invalidation or
+		// an expiry is not replaced by an older row.
+		if point.Invalid || point.ExpiresAfter > 0 && height > point.ExpiresAfter {
+			return decimal.Decimal{}, 0, false
+		}
+		return point.USD, point.Hops, true
 	}
 	if peg, ok := processor.options.Catalog.Anchor(token); ok {
 		return peg, 0, true
@@ -252,8 +258,9 @@ func (past pastPrices) at(token string, height int64) (tokenPrice, bool) {
 
 // pastQuote is a counterpart's USD price and graph hops at a past block.
 type pastQuote struct {
-	usd  decimal.Decimal
-	hops uint8
+	usd          decimal.Decimal
+	hops         uint8
+	expiresAfter int64
 }
 
 // pastPrices prices each token whose decimals just arrived at every earlier
@@ -272,10 +279,12 @@ func (processor *Processor) pastPrices(chainID uint64, ready []readyTrade, serie
 	}
 	states := make(map[string]pool)
 	poolsOf := make(map[string][]string)
-	quotes := make(map[string]pastQuote)
 	for start := 0; start < len(ready); {
 		height := ready[start].held.Height
 		touched := make(map[string]struct{})
+		// Quotes belong to this block only. A map outside the loop would
+		// keep block 100's price and apply it to block 101.
+		quotes := make(map[string]pastQuote)
 		end := start
 		for ; end < len(ready) && ready[end].held.Height == height; end++ {
 			item := ready[end]
@@ -309,7 +318,16 @@ func (processor *Processor) pastPrices(chainID uint64, ready []readyTrade, serie
 		quote := func(token string) (pastQuote, bool) {
 			if _, stored := series[token]; stored {
 				usd, hops, ok := processor.priceAt(series, token, height)
-				return pastQuote{usd: usd, hops: hops}, ok
+				var expires int64
+				if points := series[token]; ok {
+					for index := len(points) - 1; index >= 0; index-- {
+						if points[index].Height <= height {
+							expires = points[index].ExpiresAfter
+							break
+						}
+					}
+				}
+				return pastQuote{usd: usd, hops: hops, expiresAfter: expires}, ok
 			}
 			value, ok := quotes[token]
 			return value, ok
@@ -323,7 +341,7 @@ func (processor *Processor) pastPrices(chainID uint64, ready []readyTrade, serie
 			past.byKey[pastKey{token, height}] = best
 			past.prices = append(past.prices, model.TokenPrice{
 				ChainID: chainID, Token: token, BlockHeight: height, BlockTime: blockTime,
-				PriceUSD: best.USD, Source: model.PriceSourceGraph, Hops: best.Hops, LiquidityUSD: best.LiquidityUSD,
+				PriceUSD: best.USD, Source: model.PriceSourceGraph, Hops: best.Hops, LiquidityUSD: best.LiquidityUSD, ExpiresAfter: best.ExpiresAfter,
 			})
 		}
 		start = end
@@ -366,7 +384,7 @@ func (processor *Processor) pastQuote(token string, pools []string, states map[s
 		}
 		best = tokenPrice{
 			USD: relative.Mul(counterpart.usd).Round(precision), Hops: counterpart.hops + 1,
-			Via: other, Pool: id, LiquidityUSD: liquidity,
+			Via: other, Pool: id, LiquidityUSD: liquidity, ExpiresAfter: counterpart.expiresAfter,
 		}
 		found = true
 	}

@@ -292,8 +292,13 @@ type Market struct {
 	// whose quote raised starts near zero; 0 lets every curve trade price its
 	// token and join its candles.
 	CurveMinLiquidityUsd float64 `protobuf:"fixed64,14,opt,name=curve_min_liquidity_usd,json=curveMinLiquidityUsd,proto3" json:"curve_min_liquidity_usd,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// liquidity moves Uniswap V3 tick seeding into market-engine.
+	// off keeps upstream snapshots. shadow compares an in-process read and
+	// writes no new state. active replaces upstream snapshots inside
+	// active_ranges, or from cutover_height when no range is set.
+	Liquidity     *Liquidity `protobuf:"bytes,15,opt,name=liquidity,proto3" json:"liquidity,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Market) Reset() {
@@ -424,6 +429,258 @@ func (x *Market) GetCurveMinLiquidityUsd() float64 {
 	return 0
 }
 
+func (x *Market) GetLiquidity() *Liquidity {
+	if x != nil {
+		return x.Liquidity
+	}
+	return nil
+}
+
+// Liquidity configures built-in CLAMM seeding. active requires
+// state.driver postgres so a restart keeps pending reads.
+type Liquidity struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// mode is off, shadow or active.
+	Mode string `protobuf:"bytes,1,opt,name=mode,proto3" json:"mode,omitempty"`
+	// cutover_height is the shorthand range [cutover_height, +inf) for
+	// uniswap_v3 when active_ranges is empty.
+	CutoverHeight int64          `protobuf:"varint,2,opt,name=cutover_height,json=cutoverHeight,proto3" json:"cutover_height,omitempty"`
+	ActiveRanges  []*ActiveRange `protobuf:"bytes,3,rep,name=active_ranges,json=activeRanges,proto3" json:"active_ranges,omitempty"`
+	// sync_call_budget is how many RPC calls one block may spend seeding.
+	// A pool that needs more is read in the background. 0 means 256.
+	SyncCallBudget int32 `protobuf:"varint,4,opt,name=sync_call_budget,json=syncCallBudget,proto3" json:"sync_call_budget,omitempty"`
+	// replay_window is how many recent blocks a late seed can replay. 0 means 64.
+	ReplayWindow int32 `protobuf:"varint,5,opt,name=replay_window,json=replayWindow,proto3" json:"replay_window,omitempty"`
+	// background_workers caps in-process reads of pools over the sync budget.
+	// 0 means 2.
+	BackgroundWorkers int32 `protobuf:"varint,6,opt,name=background_workers,json=backgroundWorkers,proto3" json:"background_workers,omitempty"`
+	// chains overrides mode for one chain name. Other chains keep the outer mode,
+	// so one chain can be the shadow or active pilot.
+	Chains []*ChainLiquidity `protobuf:"bytes,7,rep,name=chains,proto3" json:"chains,omitempty"`
+	// sync_timeout bounds the synchronous seed calls of one block. 0 means 2s.
+	SyncTimeout   *durationpb.Duration `protobuf:"bytes,8,opt,name=sync_timeout,json=syncTimeout,proto3" json:"sync_timeout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Liquidity) Reset() {
+	*x = Liquidity{}
+	mi := &file_app_engine_conf_conf_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Liquidity) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Liquidity) ProtoMessage() {}
+
+func (x *Liquidity) ProtoReflect() protoreflect.Message {
+	mi := &file_app_engine_conf_conf_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Liquidity.ProtoReflect.Descriptor instead.
+func (*Liquidity) Descriptor() ([]byte, []int) {
+	return file_app_engine_conf_conf_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *Liquidity) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *Liquidity) GetCutoverHeight() int64 {
+	if x != nil {
+		return x.CutoverHeight
+	}
+	return 0
+}
+
+func (x *Liquidity) GetActiveRanges() []*ActiveRange {
+	if x != nil {
+		return x.ActiveRanges
+	}
+	return nil
+}
+
+func (x *Liquidity) GetSyncCallBudget() int32 {
+	if x != nil {
+		return x.SyncCallBudget
+	}
+	return 0
+}
+
+func (x *Liquidity) GetReplayWindow() int32 {
+	if x != nil {
+		return x.ReplayWindow
+	}
+	return 0
+}
+
+func (x *Liquidity) GetBackgroundWorkers() int32 {
+	if x != nil {
+		return x.BackgroundWorkers
+	}
+	return 0
+}
+
+func (x *Liquidity) GetChains() []*ChainLiquidity {
+	if x != nil {
+		return x.Chains
+	}
+	return nil
+}
+
+func (x *Liquidity) GetSyncTimeout() *durationpb.Duration {
+	if x != nil {
+		return x.SyncTimeout
+	}
+	return nil
+}
+
+// ChainLiquidity is one chain's seeding mode. Empty fields inherit the outer
+// liquidity settings.
+type ChainLiquidity struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Chain         string                 `protobuf:"bytes,1,opt,name=chain,proto3" json:"chain,omitempty"`
+	Mode          string                 `protobuf:"bytes,2,opt,name=mode,proto3" json:"mode,omitempty"`
+	CutoverHeight int64                  `protobuf:"varint,3,opt,name=cutover_height,json=cutoverHeight,proto3" json:"cutover_height,omitempty"`
+	ActiveRanges  []*ActiveRange         `protobuf:"bytes,4,rep,name=active_ranges,json=activeRanges,proto3" json:"active_ranges,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ChainLiquidity) Reset() {
+	*x = ChainLiquidity{}
+	mi := &file_app_engine_conf_conf_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ChainLiquidity) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ChainLiquidity) ProtoMessage() {}
+
+func (x *ChainLiquidity) ProtoReflect() protoreflect.Message {
+	mi := &file_app_engine_conf_conf_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ChainLiquidity.ProtoReflect.Descriptor instead.
+func (*ChainLiquidity) Descriptor() ([]byte, []int) {
+	return file_app_engine_conf_conf_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ChainLiquidity) GetChain() string {
+	if x != nil {
+		return x.Chain
+	}
+	return ""
+}
+
+func (x *ChainLiquidity) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *ChainLiquidity) GetCutoverHeight() int64 {
+	if x != nil {
+		return x.CutoverHeight
+	}
+	return 0
+}
+
+func (x *ChainLiquidity) GetActiveRanges() []*ActiveRange {
+	if x != nil {
+		return x.ActiveRanges
+	}
+	return nil
+}
+
+// ActiveRange is one inclusive-exclusive height span where built-in seeding
+// replaces upstream snapshots. to_height 0 means unbounded.
+type ActiveRange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Protocol      string                 `protobuf:"bytes,1,opt,name=protocol,proto3" json:"protocol,omitempty"`
+	FromHeight    int64                  `protobuf:"varint,2,opt,name=from_height,json=fromHeight,proto3" json:"from_height,omitempty"`
+	ToHeight      int64                  `protobuf:"varint,3,opt,name=to_height,json=toHeight,proto3" json:"to_height,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ActiveRange) Reset() {
+	*x = ActiveRange{}
+	mi := &file_app_engine_conf_conf_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ActiveRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ActiveRange) ProtoMessage() {}
+
+func (x *ActiveRange) ProtoReflect() protoreflect.Message {
+	mi := &file_app_engine_conf_conf_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ActiveRange.ProtoReflect.Descriptor instead.
+func (*ActiveRange) Descriptor() ([]byte, []int) {
+	return file_app_engine_conf_conf_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ActiveRange) GetProtocol() string {
+	if x != nil {
+		return x.Protocol
+	}
+	return ""
+}
+
+func (x *ActiveRange) GetFromHeight() int64 {
+	if x != nil {
+		return x.FromHeight
+	}
+	return 0
+}
+
+func (x *ActiveRange) GetToHeight() int64 {
+	if x != nil {
+		return x.ToHeight
+	}
+	return 0
+}
+
 type DepthBand struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	MaxFee        uint32                 `protobuf:"varint,1,opt,name=max_fee,json=maxFee,proto3" json:"max_fee,omitempty"`
@@ -434,7 +691,7 @@ type DepthBand struct {
 
 func (x *DepthBand) Reset() {
 	*x = DepthBand{}
-	mi := &file_app_engine_conf_conf_proto_msgTypes[4]
+	mi := &file_app_engine_conf_conf_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -446,7 +703,7 @@ func (x *DepthBand) String() string {
 func (*DepthBand) ProtoMessage() {}
 
 func (x *DepthBand) ProtoReflect() protoreflect.Message {
-	mi := &file_app_engine_conf_conf_proto_msgTypes[4]
+	mi := &file_app_engine_conf_conf_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -459,7 +716,7 @@ func (x *DepthBand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DepthBand.ProtoReflect.Descriptor instead.
 func (*DepthBand) Descriptor() ([]byte, []int) {
-	return file_app_engine_conf_conf_proto_rawDescGZIP(), []int{4}
+	return file_app_engine_conf_conf_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *DepthBand) GetMaxFee() uint32 {
@@ -497,7 +754,7 @@ const file_app_engine_conf_conf_proto_rawDesc = "" +
 	"clickhouse\"Q\n" +
 	"\x05State\x12\x16\n" +
 	"\x06driver\x18\x01 \x01(\tR\x06driver\x120\n" +
-	"\bpostgres\x18\x02 \x01(\v2\x14.pkg.config.PostgresR\bpostgres\"\xad\x05\n" +
+	"\bpostgres\x18\x02 \x01(\v2\x14.pkg.config.PostgresR\bpostgres\"\xe7\x05\n" +
 	"\x06Market\x12*\n" +
 	"\x11min_liquidity_usd\x18\x01 \x01(\x01R\x0fminLiquidityUsd\x127\n" +
 	"\x18candle_min_liquidity_usd\x18\x02 \x01(\x01R\x15candleMinLiquidityUsd\x12\x19\n" +
@@ -514,7 +771,27 @@ const file_app_engine_conf_conf_proto_rawDesc = "" +
 	"\vdepth_bands\x18\f \x03(\v2\x1a.app.engine.conf.DepthBandR\n" +
 	"depthBands\x121\n" +
 	"\x15dynamic_fee_depth_bps\x18\r \x01(\rR\x12dynamicFeeDepthBps\x125\n" +
-	"\x17curve_min_liquidity_usd\x18\x0e \x01(\x01R\x14curveMinLiquidityUsd\"6\n" +
+	"\x17curve_min_liquidity_usd\x18\x0e \x01(\x01R\x14curveMinLiquidityUsd\x128\n" +
+	"\tliquidity\x18\x0f \x01(\v2\x1a.app.engine.conf.LiquidityR\tliquidity\"\xfe\x02\n" +
+	"\tLiquidity\x12\x12\n" +
+	"\x04mode\x18\x01 \x01(\tR\x04mode\x12%\n" +
+	"\x0ecutover_height\x18\x02 \x01(\x03R\rcutoverHeight\x12A\n" +
+	"\ractive_ranges\x18\x03 \x03(\v2\x1c.app.engine.conf.ActiveRangeR\factiveRanges\x12(\n" +
+	"\x10sync_call_budget\x18\x04 \x01(\x05R\x0esyncCallBudget\x12#\n" +
+	"\rreplay_window\x18\x05 \x01(\x05R\freplayWindow\x12-\n" +
+	"\x12background_workers\x18\x06 \x01(\x05R\x11backgroundWorkers\x127\n" +
+	"\x06chains\x18\a \x03(\v2\x1f.app.engine.conf.ChainLiquidityR\x06chains\x12<\n" +
+	"\fsync_timeout\x18\b \x01(\v2\x19.google.protobuf.DurationR\vsyncTimeout\"\xa4\x01\n" +
+	"\x0eChainLiquidity\x12\x14\n" +
+	"\x05chain\x18\x01 \x01(\tR\x05chain\x12\x12\n" +
+	"\x04mode\x18\x02 \x01(\tR\x04mode\x12%\n" +
+	"\x0ecutover_height\x18\x03 \x01(\x03R\rcutoverHeight\x12A\n" +
+	"\ractive_ranges\x18\x04 \x03(\v2\x1c.app.engine.conf.ActiveRangeR\factiveRanges\"g\n" +
+	"\vActiveRange\x12\x1a\n" +
+	"\bprotocol\x18\x01 \x01(\tR\bprotocol\x12\x1f\n" +
+	"\vfrom_height\x18\x02 \x01(\x03R\n" +
+	"fromHeight\x12\x1b\n" +
+	"\tto_height\x18\x03 \x01(\x03R\btoHeight\"6\n" +
 	"\tDepthBand\x12\x17\n" +
 	"\amax_fee\x18\x01 \x01(\rR\x06maxFee\x12\x10\n" +
 	"\x03bps\x18\x02 \x01(\rR\x03bpsBHZFgithub.com/AloneAtWar/chainstream-market/internal/app/engine/conf;confb\x06proto3"
@@ -531,41 +808,49 @@ func file_app_engine_conf_conf_proto_rawDescGZIP() []byte {
 	return file_app_engine_conf_conf_proto_rawDescData
 }
 
-var file_app_engine_conf_conf_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_app_engine_conf_conf_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_app_engine_conf_conf_proto_goTypes = []any{
 	(*Bootstrap)(nil),           // 0: app.engine.conf.Bootstrap
 	(*Storage)(nil),             // 1: app.engine.conf.Storage
 	(*State)(nil),               // 2: app.engine.conf.State
 	(*Market)(nil),              // 3: app.engine.conf.Market
-	(*DepthBand)(nil),           // 4: app.engine.conf.DepthBand
-	(*config.Source)(nil),       // 5: pkg.config.Source
-	(*config.Kafka)(nil),        // 6: pkg.config.Kafka
-	(*config.Live)(nil),         // 7: pkg.config.Live
-	(*config.Metrics)(nil),      // 8: pkg.config.Metrics
-	(*config.Chain)(nil),        // 9: pkg.config.Chain
-	(*config.ClickHouse)(nil),   // 10: pkg.config.ClickHouse
-	(*config.Postgres)(nil),     // 11: pkg.config.Postgres
-	(*durationpb.Duration)(nil), // 12: google.protobuf.Duration
+	(*Liquidity)(nil),           // 4: app.engine.conf.Liquidity
+	(*ChainLiquidity)(nil),      // 5: app.engine.conf.ChainLiquidity
+	(*ActiveRange)(nil),         // 6: app.engine.conf.ActiveRange
+	(*DepthBand)(nil),           // 7: app.engine.conf.DepthBand
+	(*config.Source)(nil),       // 8: pkg.config.Source
+	(*config.Kafka)(nil),        // 9: pkg.config.Kafka
+	(*config.Live)(nil),         // 10: pkg.config.Live
+	(*config.Metrics)(nil),      // 11: pkg.config.Metrics
+	(*config.Chain)(nil),        // 12: pkg.config.Chain
+	(*config.ClickHouse)(nil),   // 13: pkg.config.ClickHouse
+	(*config.Postgres)(nil),     // 14: pkg.config.Postgres
+	(*durationpb.Duration)(nil), // 15: google.protobuf.Duration
 }
 var file_app_engine_conf_conf_proto_depIdxs = []int32{
-	5,  // 0: app.engine.conf.Bootstrap.source:type_name -> pkg.config.Source
-	6,  // 1: app.engine.conf.Bootstrap.kafka:type_name -> pkg.config.Kafka
+	8,  // 0: app.engine.conf.Bootstrap.source:type_name -> pkg.config.Source
+	9,  // 1: app.engine.conf.Bootstrap.kafka:type_name -> pkg.config.Kafka
 	1,  // 2: app.engine.conf.Bootstrap.storage:type_name -> app.engine.conf.Storage
 	2,  // 3: app.engine.conf.Bootstrap.state:type_name -> app.engine.conf.State
 	3,  // 4: app.engine.conf.Bootstrap.market:type_name -> app.engine.conf.Market
-	7,  // 5: app.engine.conf.Bootstrap.live:type_name -> pkg.config.Live
-	8,  // 6: app.engine.conf.Bootstrap.metrics:type_name -> pkg.config.Metrics
-	9,  // 7: app.engine.conf.Bootstrap.chains:type_name -> pkg.config.Chain
-	10, // 8: app.engine.conf.Storage.clickhouse:type_name -> pkg.config.ClickHouse
-	11, // 9: app.engine.conf.State.postgres:type_name -> pkg.config.Postgres
-	12, // 10: app.engine.conf.Market.intervals:type_name -> google.protobuf.Duration
-	12, // 11: app.engine.conf.Market.backfill_wait:type_name -> google.protobuf.Duration
-	4,  // 12: app.engine.conf.Market.depth_bands:type_name -> app.engine.conf.DepthBand
-	13, // [13:13] is the sub-list for method output_type
-	13, // [13:13] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	10, // 5: app.engine.conf.Bootstrap.live:type_name -> pkg.config.Live
+	11, // 6: app.engine.conf.Bootstrap.metrics:type_name -> pkg.config.Metrics
+	12, // 7: app.engine.conf.Bootstrap.chains:type_name -> pkg.config.Chain
+	13, // 8: app.engine.conf.Storage.clickhouse:type_name -> pkg.config.ClickHouse
+	14, // 9: app.engine.conf.State.postgres:type_name -> pkg.config.Postgres
+	15, // 10: app.engine.conf.Market.intervals:type_name -> google.protobuf.Duration
+	15, // 11: app.engine.conf.Market.backfill_wait:type_name -> google.protobuf.Duration
+	7,  // 12: app.engine.conf.Market.depth_bands:type_name -> app.engine.conf.DepthBand
+	4,  // 13: app.engine.conf.Market.liquidity:type_name -> app.engine.conf.Liquidity
+	6,  // 14: app.engine.conf.Liquidity.active_ranges:type_name -> app.engine.conf.ActiveRange
+	5,  // 15: app.engine.conf.Liquidity.chains:type_name -> app.engine.conf.ChainLiquidity
+	15, // 16: app.engine.conf.Liquidity.sync_timeout:type_name -> google.protobuf.Duration
+	6,  // 17: app.engine.conf.ChainLiquidity.active_ranges:type_name -> app.engine.conf.ActiveRange
+	18, // [18:18] is the sub-list for method output_type
+	18, // [18:18] is the sub-list for method input_type
+	18, // [18:18] is the sub-list for extension type_name
+	18, // [18:18] is the sub-list for extension extendee
+	0,  // [0:18] is the sub-list for field type_name
 }
 
 func init() { file_app_engine_conf_conf_proto_init() }
@@ -579,7 +864,7 @@ func file_app_engine_conf_conf_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_app_engine_conf_conf_proto_rawDesc), len(file_app_engine_conf_conf_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

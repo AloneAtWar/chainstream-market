@@ -34,6 +34,19 @@ const (
 	defaultLateTradesPerToken    = 1000
 	defaultBackfillBlocks        = 50400
 	defaultBackfillWait          = 30 * time.Second
+	defaultSyncCallBudget        = 256
+	defaultReplayWindow          = 64
+	defaultBackgroundWorkers     = 2
+	defaultSyncTimeout           = 2 * time.Second
+)
+
+const (
+	// LiquidityOff 继续使用上游 tick 快照。
+	LiquidityOff = "off"
+	// LiquidityShadow 在进程内读取 Uniswap V3 并与上游快照比对，不写新状态。
+	LiquidityShadow = "shadow"
+	// LiquidityActive 从切流区间起用内置读取替换上游快照。
+	LiquidityActive = "active"
 )
 
 // DefaultIntervals are the candle sizes used when none are configured.
@@ -150,6 +163,22 @@ func (bootstrap *Bootstrap) ApplyDefaults() {
 		market.BackfillBlocks = defaultBackfillBlocks
 	}
 	config.DefaultDuration(&market.BackfillWait, defaultBackfillWait)
+	if market.Liquidity == nil {
+		market.Liquidity = &Liquidity{}
+	}
+	if strings.TrimSpace(market.Liquidity.Mode) == "" {
+		market.Liquidity.Mode = LiquidityOff
+	}
+	if market.Liquidity.SyncCallBudget == 0 {
+		market.Liquidity.SyncCallBudget = defaultSyncCallBudget
+	}
+	if market.Liquidity.ReplayWindow == 0 {
+		market.Liquidity.ReplayWindow = defaultReplayWindow
+	}
+	if market.Liquidity.BackgroundWorkers == 0 {
+		market.Liquidity.BackgroundWorkers = defaultBackgroundWorkers
+	}
+	config.DefaultDuration(&market.Liquidity.SyncTimeout, defaultSyncTimeout)
 }
 
 // Validate reports the first invalid setting of a defaulted Bootstrap.
@@ -174,7 +203,68 @@ func (bootstrap *Bootstrap) Validate() error {
 	if err := bootstrap.GetState().validate(); err != nil {
 		return err
 	}
+	if err := bootstrap.GetMarket().GetLiquidity().validate(bootstrap.GetState().GetDriver()); err != nil {
+		return err
+	}
+	chainNames := make(map[string]struct{}, len(bootstrap.GetChains()))
+	for _, chain := range bootstrap.GetChains() {
+		chainNames[chain.GetName()] = struct{}{}
+	}
+	for _, override := range bootstrap.GetMarket().GetLiquidity().GetChains() {
+		if _, ok := chainNames[override.GetChain()]; !ok {
+			return fmt.Errorf("conf: liquidity chain override %q is not in bootstrap.chains", override.GetChain())
+		}
+	}
 	return config.ValidateChains(bootstrap.GetChains(), live)
+}
+
+func (liquidity *Liquidity) validate(stateDriver string) error {
+	if liquidity.GetSyncCallBudget() < 0 || liquidity.GetReplayWindow() < 0 || liquidity.GetBackgroundWorkers() < 0 {
+		return errors.New("conf: liquidity budget, window and workers must not be negative")
+	}
+	if liquidity.GetSyncTimeout().AsDuration() < 0 {
+		return errors.New("conf: liquidity.sync_timeout must not be negative")
+	}
+	if err := validateLiquidityMode(liquidity.GetMode(), liquidity.GetCutoverHeight(), liquidity.GetActiveRanges(), stateDriver, "liquidity"); err != nil {
+		return err
+	}
+	for _, chain := range liquidity.GetChains() {
+		if strings.TrimSpace(chain.GetChain()) == "" {
+			return errors.New("conf: liquidity chain override needs a chain name")
+		}
+		mode := chain.GetMode()
+		if mode == "" {
+			mode = liquidity.GetMode()
+		}
+		cutover, spans := chain.GetCutoverHeight(), chain.GetActiveRanges()
+		if cutover == 0 && len(spans) == 0 {
+			cutover, spans = liquidity.GetCutoverHeight(), liquidity.GetActiveRanges()
+		}
+		if err := validateLiquidityMode(mode, cutover, spans, stateDriver, "liquidity chain "+chain.GetChain()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateLiquidityMode(mode string, cutover int64, spans []*ActiveRange, stateDriver, what string) error {
+	switch mode {
+	case LiquidityOff, LiquidityShadow, LiquidityActive:
+	default:
+		return fmt.Errorf("conf: %s mode %q must be off, shadow or active", what, mode)
+	}
+	if mode == LiquidityActive && stateDriver != StatePostgres {
+		return fmt.Errorf("conf: %s active needs state.driver postgres", what)
+	}
+	if mode == LiquidityActive && cutover <= 0 && len(spans) == 0 {
+		return fmt.Errorf("conf: %s active needs cutover_height or active_ranges", what)
+	}
+	for _, span := range spans {
+		if span.GetFromHeight() < 0 || (span.GetToHeight() != 0 && span.GetToHeight() <= span.GetFromHeight()) {
+			return fmt.Errorf("conf: %s range %s [%d, %d) is empty", what, span.GetProtocol(), span.GetFromHeight(), span.GetToHeight())
+		}
+	}
+	return nil
 }
 
 func (market *Market) validate() error {

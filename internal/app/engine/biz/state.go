@@ -58,6 +58,7 @@ func (processor *Processor) TakeDelta() (StateDelta, error) {
 		processor.decimals.take, processor.pools.take, processor.prices.take,
 		processor.orientations.take, processor.candles.take, processor.oracle.take, processor.late.take,
 		processor.missed.take, processor.ticks.take, processor.clamm.take, processor.balances.take,
+		processor.pending.take, processor.invalidations.take, processor.poolMeta.take,
 	} {
 		if err := take(&delta); err != nil {
 			return StateDelta{}, err
@@ -77,17 +78,20 @@ func (processor *Processor) Restore(state State) error {
 		load func(StateEntry) error
 		undo func(StateUndo) error
 	}{
-		kindDecimals:                {processor.decimals.load, processor.decimals.loadUndo},
-		kindPools:                   {processor.pools.load, processor.pools.loadUndo},
-		kindPrices:                  {processor.prices.load, processor.prices.loadUndo},
-		kindOrientations:            {processor.orientations.load, processor.orientations.loadUndo},
-		kindCandles:                 {processor.candles.load, processor.candles.loadUndo},
-		kindOracle:                  {processor.oracle.load, processor.oracle.loadUndo},
-		kindLate:                    {processor.late.load, processor.late.loadUndo},
-		kindMissed:                  {processor.missed.load, processor.missed.loadUndo},
-		model.StateKindTicks:        {processor.ticks.load, processor.ticks.loadUndo},
-		model.StateKindCLAMMPools:   {processor.clamm.load, processor.clamm.loadUndo},
-		model.StateKindBalancePools: {processor.balances.load, processor.balances.loadUndo},
+		kindDecimals:                             {processor.decimals.load, processor.decimals.loadUndo},
+		kindPools:                                {processor.pools.load, processor.pools.loadUndo},
+		kindPrices:                               {processor.prices.load, processor.prices.loadUndo},
+		kindOrientations:                         {processor.orientations.load, processor.orientations.loadUndo},
+		kindCandles:                              {processor.candles.load, processor.candles.loadUndo},
+		kindOracle:                               {processor.oracle.load, processor.oracle.loadUndo},
+		kindLate:                                 {processor.late.load, processor.late.loadUndo},
+		kindMissed:                               {processor.missed.load, processor.missed.loadUndo},
+		model.StateKindTicks:                     {processor.ticks.load, processor.ticks.loadUndo},
+		model.StateKindCLAMMPools:                {processor.clamm.load, processor.clamm.loadUndo},
+		model.StateKindBalancePools:              {processor.balances.load, processor.balances.loadUndo},
+		model.StateKindPendingReads:              {processor.pending.load, processor.pending.loadUndo},
+		model.StateKindPendingPriceInvalidations: {processor.invalidations.load, processor.invalidations.loadUndo},
+		model.StateKindPoolMeta:                  {processor.poolMeta.load, processor.poolMeta.loadUndo},
 	}
 	for _, entry := range state.Entries {
 		loader, ok := loaders[entry.Kind]
@@ -111,6 +115,7 @@ func (processor *Processor) Restore(state State) error {
 	processor.rebuildLate()
 	processor.rebuildTicks()
 	processor.rebuildBalances()
+	processor.rebuildCLAMM()
 
 	ids := make([]string, 0, len(processor.pools.values))
 	for id := range processor.pools.values {

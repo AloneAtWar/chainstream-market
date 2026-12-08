@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -80,6 +81,31 @@ func TestBalancesReportsBatchErrors(t *testing.T) {
 	}
 	if _, err := New(Options{}); err == nil {
 		t.Fatal("New() without url error = nil")
+	}
+}
+
+func TestRateLimitFailsWithoutRetry(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		calls++
+		writer.WriteHeader(http.StatusTooManyRequests)
+		_, _ = writer.Write([]byte("too many requests")) //nolint:errcheck // test server
+	}))
+	defer server.Close()
+	client, err := New(Options{URL: server.URL, FastFailRateLimit: true, Exact: true})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	_, err = client.Balances(context.Background(), Block{Height: 10, Hash: blockA}, []BalanceQuery{{Token: token, Holder: alice}})
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("Balances() error = %v, want ErrRateLimited", err)
+	}
+	if calls != 1 {
+		t.Fatalf("HTTP calls = %d, want 1", calls)
+	}
+	// A bare "429" inside revert data or a block hash must not be misclassified as rate limiting.
+	if isRateLimitError(errors.New("execution reverted: 0x00429000")) {
+		t.Fatal("bare 429 in hex data was misclassified as ErrRateLimited")
 	}
 }
 

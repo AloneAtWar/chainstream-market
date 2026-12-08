@@ -13,6 +13,12 @@ import (
 
 func TestClientCountsRequestsAndFailures(t *testing.T) {
 	const chain = "rpc-metrics-test"
+	okRequests := metrics.RPCRequests.WithLabelValues(chain, "ok")
+	failedRequests := metrics.RPCRequests.WithLabelValues(chain, "error")
+	failures := metrics.RPCFailures.WithLabelValues(chain)
+	okBefore := testutil.ToFloat64(okRequests)
+	failedBefore := testutil.ToFloat64(failedRequests)
+	failuresBefore := testutil.ToFloat64(failures)
 	node := rpctest.NewNode()
 	defer node.Close()
 	node.SetBalance(blockA, token, alice, 1)
@@ -38,15 +44,15 @@ func TestClientCountsRequestsAndFailures(t *testing.T) {
 		t.Fatal("CallLatest() against a failing node error = nil")
 	}
 
-	if got := testutil.ToFloat64(metrics.RPCRequests.WithLabelValues(chain, "ok")); got != 2 {
-		t.Errorf("ok requests = %v, want 2", got)
+	if got := testutil.ToFloat64(okRequests); got != okBefore+2 {
+		t.Errorf("ok requests = %v, want %v", got, okBefore+2)
 	}
 	// The SDK tries a failed request three times; every attempt is counted.
-	if got := testutil.ToFloat64(metrics.RPCRequests.WithLabelValues(chain, "error")); got != 3 {
-		t.Errorf("failed requests = %v, want 3", got)
+	if got := testutil.ToFloat64(failedRequests); got != failedBefore+3 {
+		t.Errorf("failed requests = %v, want %v", got, failedBefore+3)
 	}
 	// Three failed attempts plus the call without state.
-	if got := testutil.ToFloat64(metrics.RPCFailures.WithLabelValues(chain)); got != 4 {
-		t.Errorf("failures = %v, want 4", got)
+	if got := testutil.ToFloat64(failures); got != failuresBefore+4 {
+		t.Errorf("failures = %v, want %v", got, failuresBefore+4)
 	}
 }

@@ -52,14 +52,15 @@ func (server *Server) tokenList(writer http.ResponseWriter, request *http.Reques
 	for index, token := range tokens {
 		body[index] = rankedTokenResponse{
 			Token: token.Token, Name: token.Name, Symbol: token.Symbol, Decimals: token.Decimals, Ranked: token.Ranked,
-			PriceHeight: token.PriceHeight, PriceChange24h: token.PriceChange24h.String(),
-			Volume24hUSD: token.Volume24hUSD.String(), Trades24h: token.Trades24h,
+			PriceChange24h: token.PriceChange24h.String(),
+			Volume24hUSD:   token.Volume24hUSD.String(), Trades24h: token.Trades24h,
 			LiquidityUSD: token.LiquidityUSD.String(), Holders: token.Holders,
 			CreatedHeight: token.CreatedHeight, CreatedTime: token.CreatedTime,
 		}
 		if token.PriceUSD != nil {
 			price := token.PriceUSD.String()
 			body[index].PriceUSD = &price
+			body[index].PriceHeight = token.PriceHeight
 		}
 		if refreshedAt == nil && !token.RefreshedAt.IsZero() {
 			unix := token.RefreshedAt.Unix()

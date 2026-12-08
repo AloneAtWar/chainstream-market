@@ -35,6 +35,15 @@ func (source *rankingSource) ChainHead(ctx context.Context, chainID uint64) (tim
 	return rows[0].BlockTime.UTC(), true, nil
 }
 
+func (source *rankingSource) chainHeight(ctx context.Context, chainID uint64) (int64, error) {
+	var head int64
+	err := source.db.WithContext(ctx).Raw(`SELECT coalesce(max(block_height), 0) FROM blocks WHERE chain_id = ?`, chainID).Scan(&head).Error
+	if err != nil {
+		return 0, fmt.Errorf("clickhouse store: query chain head: %w", err)
+	}
+	return head, nil
+}
+
 // TokenActivity reads each bucket's current version first, then sums the
 // buckets per token. Buckets chain open to previous close, so the earliest
 // bucket's open is the price the window started at.
@@ -83,10 +92,35 @@ func (source *rankingSource) TokenActivity(ctx context.Context, chainID uint64, 
 // partitions and their min/max index narrow to recent parts, then reads each
 // one's latest row through the (chain_id, token) sort key.
 func (source *rankingSource) LatestQuotes(ctx context.Context, chainID uint64, since time.Time, tokens []string) ([]model.TokenQuote, error) {
+	head, err := source.chainHeight(ctx, chainID)
+	if err != nil {
+		return nil, err
+	}
 	filter, args := "", []any{chainID}
 	if !since.IsZero() {
-		filter = ` AND (token IN (SELECT token FROM token_prices WHERE chain_id = ? AND block_time >= ?)`
-		args = append(args, chainID, since)
+		// block_time misses a revision of an older price written later.
+		// revision_height after the last block before the window catches it.
+		filter = ` AND (token IN (
+			SELECT token FROM token_prices
+			WHERE chain_id = ? AND (
+				block_time >= ?
+				OR revision_height > (
+					SELECT max(block_height) FROM blocks WHERE chain_id = ? AND block_time < ?
+				)
+			))
+				OR token IN (
+					SELECT token FROM (
+						SELECT token, argMax(expires_after, (block_height, revision_height)) AS latest_expires
+						FROM token_prices
+						WHERE chain_id = ? AND token IN (
+							SELECT token FROM token_prices WHERE chain_id = ? AND expires_after > 0
+						)
+						GROUP BY token
+						HAVING latest_expires > 0 AND latest_expires < ?
+							AND latest_expires >= (SELECT coalesce(max(block_height), 0) FROM blocks WHERE chain_id = ? AND block_time < ?)
+					)
+				)`
+		args = append(args, chainID, since, chainID, since, chainID, chainID, head, chainID, since)
 		if len(tokens) > 0 {
 			filter += ` OR token IN ?`
 			args = append(args, tokens)
@@ -96,9 +130,15 @@ func (source *rankingSource) LatestQuotes(ctx context.Context, chainID uint64, s
 	// The aliases name the model's columns; prefer_column_name_to_alias
 	// keeps them from shadowing the columns the other aggregates read.
 	var rows []chdb.TokenPriceRow
-	err := source.db.WithContext(ctx).Raw(`
-		SELECT token, argMax(price_usd, block_height) AS price_usd, argMax(liquidity_usd, block_height) AS liquidity_usd,
-			max(block_height) AS block_height, argMax(block_time, block_height) AS block_time
+	err = source.db.WithContext(ctx).Raw(`
+		SELECT token,
+			argMax(price_usd, (block_height, revision_height)) AS price_usd,
+			argMax(liquidity_usd, (block_height, revision_height)) AS liquidity_usd,
+			argMax(block_height, (block_height, revision_height)) AS block_height,
+			argMax(block_time, (block_height, revision_height)) AS block_time,
+			argMax(toString(source), (block_height, revision_height)) AS source,
+			argMax(expires_after, (block_height, revision_height)) AS expires_after,
+			argMax(revision_height, (block_height, revision_height)) AS revision_height
 		FROM token_prices
 		WHERE chain_id = ?`+filter+`
 		GROUP BY token
@@ -111,10 +151,16 @@ func (source *rankingSource) LatestQuotes(ctx context.Context, chainID uint64, s
 	}
 	quotes := make([]model.TokenQuote, len(rows))
 	for index, row := range rows {
-		quotes[index] = model.TokenQuote{
+		quote := model.TokenQuote{
 			Token: row.Token, PriceUSD: row.PriceUSD, LiquidityUSD: row.LiquidityUSD,
-			BlockHeight: row.BlockHeight, BlockTime: row.BlockTime.UTC(),
+			BlockHeight: row.BlockHeight, BlockTime: row.BlockTime.UTC(), RevisionHeight: row.RevisionHeight,
+			ExpiresAfter: row.ExpiresAfter,
+			Invalid:      !model.PriceCurrent(model.ParsePriceSource(row.Source), row.ExpiresAfter, head),
 		}
+		if quote.Invalid {
+			quote.PriceUSD, quote.LiquidityUSD = decimal.Zero, decimal.Zero
+		}
+		quotes[index] = quote
 	}
 	return quotes, nil
 }

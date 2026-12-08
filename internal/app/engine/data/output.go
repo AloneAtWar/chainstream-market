@@ -83,6 +83,26 @@ func (repo *outputRepo) WriteBlock(ctx context.Context, block model.BlockOutput)
 	return nil
 }
 
+// HasRows reports whether any output table still has a row for chainID.
+// The block row is written last, so a crash can leave prices without one.
+func (repo *outputRepo) HasRows(ctx context.Context, chainID uint64) (bool, error) {
+	var found int
+	err := repo.db.WithContext(ctx).Raw(`
+		SELECT count() FROM (
+			SELECT 1 FROM blocks WHERE chain_id = ? LIMIT 1
+			UNION ALL
+			SELECT 1 FROM trades WHERE chain_id = ? LIMIT 1
+			UNION ALL
+			SELECT 1 FROM token_prices WHERE chain_id = ? LIMIT 1
+			UNION ALL
+			SELECT 1 FROM candles WHERE chain_id = ? LIMIT 1
+		)`, chainID, chainID, chainID, chainID).Scan(&found).Error
+	if err != nil {
+		return false, fmt.Errorf("clickhouse output: look for rows: %w", err)
+	}
+	return found > 0, nil
+}
+
 func (repo *outputRepo) Rewind(ctx context.Context, chainID uint64, rollbackTo int64) error {
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
@@ -97,6 +117,14 @@ func (repo *outputRepo) Rewind(ctx context.Context, chainID uint64, rollbackTo i
 
 func (repo *outputRepo) deleteFrom(ctx context.Context, chainID uint64, operator string, height int64) error {
 	for _, table := range tables {
+		var found uint64
+		probe := fmt.Sprintf("SELECT count() FROM (SELECT 1 FROM %s WHERE chain_id = ? AND %s %s ? LIMIT 1)", table.name, table.height, operator)
+		if err := repo.db.WithContext(ctx).Raw(probe, chainID, height).Scan(&found).Error; err != nil {
+			return fmt.Errorf("clickhouse output: probe %s %s %d: %w", table.name, operator, height, err)
+		}
+		if found == 0 {
+			continue
+		}
 		query := fmt.Sprintf("DELETE FROM %s WHERE chain_id = ? AND %s %s ?", table.name, table.height, operator)
 		if err := repo.db.WithContext(ctx).Exec(query, chainID, height).Error; err != nil {
 			return fmt.Errorf("clickhouse output: delete %s %s %d: %w", table.name, operator, height, err)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/AloneAtWar/chainstream-market/internal/app/engine/biz"
 	"github.com/AloneAtWar/chainstream-market/internal/app/engine/conf"
@@ -13,6 +14,7 @@ import (
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/chainsync"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/config"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/metrics"
+	"github.com/AloneAtWar/chainstream-market/internal/pkg/rpc"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/source"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/transport"
 	kratostransport "github.com/go-kratos/kratos/v2/transport"
@@ -45,6 +47,10 @@ func NewServers(
 		if err != nil {
 			return nil, fmt.Errorf("chain %s: %w", chain.GetName(), err)
 		}
+		liquidity, err := liquidityConfig(chain, market, logger)
+		if err != nil {
+			return nil, fmt.Errorf("chain %s: %w", chain.GetName(), err)
+		}
 		processor, err := biz.NewProcessor(biz.Options{
 			Catalog:               asset.DefaultCatalog(chain.GetChainId()),
 			MinLiquidityUSD:       decimal.NewFromFloat(market.GetMinLiquidityUsd()),
@@ -62,6 +68,7 @@ func NewServers(
 			BackfillBlocks:        max(market.GetBackfillBlocks(), 0),
 			DepthBands:            market.DepthBandList(),
 			DynamicFeeDepthBPS:    int(market.GetDynamicFeeDepthBps()),
+			Liquidity:             liquidity,
 			Logger:                logger.With("chain", chain.GetName()),
 		})
 		if err != nil {
@@ -84,4 +91,56 @@ func NewServers(
 		servers = append(servers, transport.NewRunner("chain "+chain.GetName(), engine.Run))
 	}
 	return servers, nil
+}
+
+// liquidityConfig turns market.liquidity into the processor setting. active
+// and shadow open the chain RPC when a url is set; active requires it.
+func liquidityConfig(chain *config.Chain, market *conf.Market, logger *slog.Logger) (biz.LiquidityConfig, error) {
+	section := market.GetLiquidity()
+	mode := section.GetMode()
+	cutover := section.GetCutoverHeight()
+	spans := section.GetActiveRanges()
+	for _, override := range section.GetChains() {
+		if override.GetChain() != chain.GetName() {
+			continue
+		}
+		if override.GetMode() != "" {
+			mode = override.GetMode()
+		}
+		if override.GetCutoverHeight() != 0 || len(override.GetActiveRanges()) > 0 {
+			cutover = override.GetCutoverHeight()
+			spans = override.GetActiveRanges()
+		}
+	}
+	config := biz.LiquidityConfig{
+		Mode: mode, CutoverHeight: cutover,
+		SyncCallBudget: int(section.GetSyncCallBudget()), ReplayWindow: int(section.GetReplayWindow()),
+		Workers: int(section.GetBackgroundWorkers()), SyncTimeout: section.GetSyncTimeout().AsDuration(),
+		Chain: chain.GetName(),
+	}
+	for _, span := range spans {
+		config.Ranges = append(config.Ranges, biz.HeightRange{
+			Protocol: span.GetProtocol(), From: span.GetFromHeight(), To: span.GetToHeight(),
+		})
+	}
+	if config.Mode == conf.LiquidityOff || config.Mode == "" {
+		return config, nil
+	}
+	if chain.GetRpcUrl() == "" {
+		if config.Mode == conf.LiquidityActive {
+			return biz.LiquidityConfig{}, fmt.Errorf("liquidity mode active needs rpc_url")
+		}
+		logger.Warn("liquidity shadow has no rpc_url; comparisons stay unpaired", "chain", chain.GetName())
+		return config, nil
+	}
+	client, err := rpc.New(rpc.Options{
+		URL: chain.GetRpcUrl(), ChainID: chain.GetChainId(), Chain: chain.GetName(), Logger: logger,
+		BatchSize: 64, BatchConcurrency: 4, FastFailRateLimit: true,
+		Timeout: 2 * time.Second,
+	})
+	if err != nil {
+		return biz.LiquidityConfig{}, err
+	}
+	config.Seeder = biz.NewV3Seeder(client)
+	return config, nil
 }

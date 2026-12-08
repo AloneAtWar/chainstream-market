@@ -89,3 +89,20 @@ func TestTokenListErrors(t *testing.T) {
 		t.Fatalf("store error status = %d", code)
 	}
 }
+
+func TestTokenListHidesInternalPriceHeightWithoutPrice(t *testing.T) {
+	height := int64(120)
+	rankings := &fakeRankings{tokens: []model.RankedToken{{
+		Token: "0xinvalid", Ranked: true, PriceHeight: &height,
+		PriceChange24h: decimal.Zero, Volume24hUSD: decimal.Zero, LiquidityUSD: decimal.Zero,
+	}}}
+	server := New(&fakeReader{}, []time.Duration{time.Minute}, nil).WithRankings(rankings)
+	code, body := serveRegistry(t, server, "/v1/chains/1/tokens")
+	want := `{"chain_id":1,"order":"desc","refreshed_at":null,"sort":"volume_24h","tokens":[` +
+		`{"token":"0xinvalid","name":null,"symbol":null,"decimals":null,"ranked":true,"price_usd":null,"price_height":null,` +
+		`"price_change_24h":"0","volume_24h_usd":"0","trades_24h":0,"liquidity_usd":"0","holders":0,` +
+		`"created_height":null,"created_time":null}]}` + "\n"
+	if code != http.StatusOK || body != want {
+		t.Fatalf("GET tokens = %d %s, want price_height null", code, body)
+	}
+}

@@ -62,7 +62,7 @@ func insertPrices(ctx context.Context, db *gorm.DB, block model.BlockOutput) err
 		rows[index] = TokenPriceRow{
 			ChainID: price.ChainID, Token: price.Token, BlockHeight: price.BlockHeight, BlockTime: price.BlockTime,
 			PriceUSD: price.PriceUSD, Source: price.Source.String(), Hops: price.Hops,
-			LiquidityUSD: price.LiquidityUSD, RevisionHeight: block.Height,
+			LiquidityUSD: price.LiquidityUSD, RevisionHeight: block.Height, ExpiresAfter: price.ExpiresAfter,
 		}
 	}
 	return insertMarket(ctx, db, "token_prices", &rows)
@@ -146,6 +146,7 @@ type TokenPriceRow struct {
 	Hops           uint8
 	LiquidityUSD   decimal.Decimal `gorm:"column:liquidity_usd"`
 	RevisionHeight int64
+	ExpiresAfter   int64
 }
 
 func (TokenPriceRow) TableName() string { return "token_prices" }

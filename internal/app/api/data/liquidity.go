@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ func NewLiquidityReader(data *Data) service.LiquidityReader { return &liquidityR
 func (reader *liquidityReader) PoolTickTable(ctx context.Context, chainID uint64, poolID string) (model.PoolTickTable, bool, error) {
 	var table model.PoolTickTable
 	found := false
+	// Repeatable read keeps the pool row and its ticks on one snapshot.
 	err := reader.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var record struct{ Value string }
 		err := tx.Raw(`SELECT value::text AS value FROM engine_state WHERE chain_id = ? AND kind = ? AND key = ?`,
@@ -57,7 +59,7 @@ func (reader *liquidityReader) PoolTickTable(ctx context.Context, chainID uint64
 		}
 		found = true
 		return nil
-	})
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return model.PoolTickTable{}, false, fmt.Errorf("postgres liquidity: %s: %w", poolID, err)
 	}

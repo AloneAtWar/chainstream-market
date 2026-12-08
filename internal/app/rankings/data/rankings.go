@@ -58,7 +58,17 @@ func (repo *rankingRepo) CommitRankings(ctx context.Context, refresh model.Ranki
 		run := &pgdb.Runner{Tx: tx}
 		queueQuotes(run, chainID, refresh)
 		queueActivity(run, chainID, refresh.Activity)
-		run.Exec(`DELETE FROM token_rankings WHERE chain_id = ? AND price_height IS NULL AND trades_24h = 0`, chainID)
+		var pruneSince *time.Time
+		if !refresh.Since.IsZero() {
+			pruneSince = &refresh.Since
+		}
+		run.Exec(`DELETE FROM token_rankings
+			WHERE chain_id = @chain AND price_usd IS NULL AND trades_24h = 0
+			AND (
+				price_height IS NULL
+				OR (CAST(@since AS timestamptz) IS NOT NULL AND (price_time IS NULL OR price_time < @since))
+			)`,
+			map[string]any{"chain": chainID, "since": pruneSince})
 		// holder-indexer keeps holder_counts current, so this is one lookup per
 		// ranked token. A token missing there has no holders.
 		run.Exec(`UPDATE token_rankings AS r SET holders = c.holders
@@ -97,12 +107,39 @@ func (repo *rankingRepo) CommitRankings(ctx context.Context, refresh model.Ranki
 }
 
 func queueQuotes(run *pgdb.Runner, chainID int64, refresh model.RankingRefresh) {
-	count := len(refresh.Quotes)
+	var priced, invalid []model.TokenQuote
+	tokens := make([]string, 0, len(refresh.Quotes))
+	for _, quote := range refresh.Quotes {
+		tokens = append(tokens, quote.Token)
+		if quote.Invalid {
+			invalid = append(invalid, quote)
+			continue
+		}
+		priced = append(priced, quote)
+	}
+	queuePriced(run, chainID, priced, refresh.Head)
+	queueInvalid(run, chainID, invalid, refresh.Head)
+	// A token the scan covered but did not return has no price rows left.
+	// Invalid tokens stay in the list so this does not wipe the height that
+	// a reorg uses to find them again.
+	var since *time.Time
+	if !refresh.Since.IsZero() {
+		since = &refresh.Since
+	}
+	run.Exec(`UPDATE token_rankings
+		SET price_usd = NULL, price_height = NULL, price_time = NULL, liquidity_usd = 0
+		WHERE chain_id = @chain AND price_height IS NOT NULL
+		  AND (CAST(@since AS timestamptz) IS NULL OR price_time >= @since) AND NOT (token = ANY(CAST(@tokens AS text[])))`,
+		map[string]any{"chain": chainID, "since": since, "tokens": pgdb.Array(tokens)})
+}
+
+func queuePriced(run *pgdb.Runner, chainID int64, quotes []model.TokenQuote, head time.Time) {
+	count := len(quotes)
 	tokens, prices, liquidity := make([]string, count), make([]string, count), make([]string, count)
 	heights, times := make([]int64, count), make([]time.Time, count)
-	for index, quote := range refresh.Quotes {
+	for index, quote := range quotes {
 		tokens[index], prices[index], liquidity[index] = quote.Token, quote.PriceUSD.String(), quote.LiquidityUSD.String()
-		heights[index], times[index] = quote.BlockHeight, quote.BlockTime
+		heights[index], times[index] = quoteMark(quote, head)
 	}
 	run.Exec(`INSERT INTO token_rankings AS r (chain_id, token, price_usd, liquidity_usd, price_height, price_time)
 		SELECT @chain, token, price::numeric, liquidity::numeric, height, priced_at
@@ -116,16 +153,44 @@ func queueQuotes(run *pgdb.Runner, chainID int64, refresh model.RankingRefresh) 
 			"chain": chainID, "tokens": pgdb.Array(tokens), "prices": pgdb.Array(prices), "liquidity": pgdb.Array(liquidity),
 			"heights": pgdb.Array(heights), "times": pgdb.Array(times),
 		})
-	// A token the scan covered but did not return has no price rows left.
-	var since *time.Time
-	if !refresh.Since.IsZero() {
-		since = &refresh.Since
+}
+
+// queueInvalid writes a withdrawn price while keeping the height and time a
+// reorg scan uses to notice the token.
+func queueInvalid(run *pgdb.Runner, chainID int64, quotes []model.TokenQuote, head time.Time) {
+	count := len(quotes)
+	tokens := make([]string, count)
+	heights, times := make([]int64, count), make([]time.Time, count)
+	for index, quote := range quotes {
+		tokens[index] = quote.Token
+		heights[index], times[index] = quoteMark(quote, head)
 	}
-	run.Exec(`UPDATE token_rankings
-		SET price_usd = NULL, price_height = NULL, price_time = NULL, liquidity_usd = 0
-		WHERE chain_id = @chain AND price_height IS NOT NULL
-		  AND (CAST(@since AS timestamptz) IS NULL OR price_time >= @since) AND NOT (token = ANY(CAST(@tokens AS text[])))`,
-		map[string]any{"chain": chainID, "since": since, "tokens": pgdb.Array(tokens)})
+	run.Exec(`INSERT INTO token_rankings AS r (chain_id, token, price_usd, liquidity_usd, price_height, price_time)
+		SELECT @chain, token, NULL::numeric, 0, height, priced_at
+		FROM unnest(CAST(@tokens AS text[]), CAST(@heights AS bigint[]), CAST(@times AS timestamptz[]))
+			AS q(token, height, priced_at)
+		ON CONFLICT (chain_id, token) DO UPDATE SET price_usd = NULL, liquidity_usd = 0,
+			price_height = EXCLUDED.price_height, price_time = EXCLUDED.price_time
+		WHERE r.price_usd IS NOT NULL
+			OR r.liquidity_usd <> 0
+			OR r.price_height IS DISTINCT FROM EXCLUDED.price_height
+			OR (r.price_time IS NULL AND EXCLUDED.price_time IS NOT NULL)`,
+		map[string]any{
+			"chain": chainID, "tokens": pgdb.Array(tokens), "heights": pgdb.Array(heights), "times": pgdb.Array(times),
+		})
+}
+
+// quoteMark returns the height and time a reorg scan should notice. A late
+// revision keeps the chain head time, so deleting that revision still finds
+// the token and restores the older price.
+func quoteMark(quote model.TokenQuote, head time.Time) (int64, time.Time) {
+	if quote.Invalid && quote.ExpiresAfter > 0 && !head.IsZero() {
+		return max(quote.BlockHeight, quote.RevisionHeight, quote.ExpiresAfter+1), head
+	}
+	if quote.RevisionHeight > quote.BlockHeight && !head.IsZero() {
+		return quote.RevisionHeight, head
+	}
+	return quote.BlockHeight, quote.BlockTime
 }
 
 func queueActivity(run *pgdb.Runner, chainID int64, activity []model.TokenActivity) {
