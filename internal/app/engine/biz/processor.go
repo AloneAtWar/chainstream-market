@@ -82,6 +82,10 @@ type Options struct {
 	DynamicFeeDepthBPS int
 	// Logger reports backfills; nil discards.
 	Logger *slog.Logger
+	// Liquidity moves Uniswap V3 tick seeding into this process. The zero
+	// value keeps upstream snapshots and writes no new state.
+	// Liquidity 把 Uniswap V3 的 tick 播种放进本进程。零值保持上游快照，不写新状态。
+	Liquidity LiquidityConfig
 }
 
 // Feed is a trusted Chainlink-style aggregator answering in USD. One
@@ -105,7 +109,8 @@ type tokenPrice struct {
 	Pool         string
 	LiquidityUSD decimal.Decimal
 	Height       int64
-	FromOracle   bool // the price is an oracle answer, not a graph price
+	FromOracle   bool  // the price is an oracle answer, not a graph price
+	ExpiresAfter int64 `json:"expires_after,omitempty"`
 }
 
 // orientation fixes a pool's quote token once it is known.
@@ -167,6 +172,30 @@ type Processor struct {
 	tokenBalancePools map[string][]string
 	derivedPools      map[string][]string
 	balanceEdges      map[string]*poolEdges
+	// pending is the seed queue. invalidations are prices dropped before
+	// ClickHouse has a row for them. poolMeta is loaded so a later writer
+	// can restore. tokenCLAMMPools indexes seeded pools by token.
+	pending         *journal[string, pendingRead]
+	invalidations   *journal[string, pendingInvalidation]
+	poolMeta        *journal[string, model.PoolMeta]
+	tokenCLAMMPools map[string][]string
+	// publishLoss is the tokens whose invalidation this block must write.
+	publishLoss map[string]struct{}
+	// pendingFuture holds seed reads whose block is still ahead of the cursor.
+	pendingFuture    map[int64][]SeedRead
+	recent           []canonicalBlock
+	shadow           map[string]shadowTable
+	shadowPending    map[string]pendingRead
+	inFlight         map[string]uint64
+	flightCancels    map[string]context.CancelFunc
+	seedResults      chan seedDelivery
+	reorgEpoch       uint64
+	enqueueSeq       int64
+	liquidity        LiquidityConfig
+	currentHeight    int64
+	circuitFailures  int
+	circuitOpenUntil int64
+	circuitProbe     bool
 	// prunedThrough is the highest height whose undo history was discarded.
 	prunedThrough int64
 	// reverted and revertTo record a revert since the last TakeDelta.
@@ -204,6 +233,9 @@ func NewProcessor(options Options) (*Processor, error) {
 	if err := validateDepthBands(&options); err != nil {
 		return nil, err
 	}
+	if err := options.Liquidity.validate(); err != nil {
+		return nil, err
+	}
 	feeds := make(map[string][]Feed, len(options.Feeds))
 	for _, feed := range options.Feeds {
 		address := normalize(feed.Address)
@@ -218,7 +250,7 @@ func NewProcessor(options Options) (*Processor, error) {
 		}
 		feeds[address] = append(feeds[address], feed)
 	}
-	return &Processor{
+	processor := &Processor{
 		options:           options,
 		decimals:          newJournal[string, uint32](stringKeys(kindDecimals)),
 		pools:             newJournal[string, pool](stringKeys(kindPools)),
@@ -236,10 +268,25 @@ func NewProcessor(options Options) (*Processor, error) {
 		tokenBalancePools: make(map[string][]string),
 		derivedPools:      make(map[string][]string),
 		balanceEdges:      make(map[string]*poolEdges),
+		pending:           newJournal[string, pendingRead](stringKeys(model.StateKindPendingReads)),
+		invalidations:     newJournal[string, pendingInvalidation](stringKeys(model.StateKindPendingPriceInvalidations)),
+		poolMeta:          newJournal[string, model.PoolMeta](stringKeys(model.StateKindPoolMeta)),
+		tokenCLAMMPools:   make(map[string][]string),
+		publishLoss:       make(map[string]struct{}),
+		pendingFuture:     make(map[int64][]SeedRead),
+		shadow:            make(map[string]shadowTable),
+		shadowPending:     make(map[string]pendingRead),
+		inFlight:          make(map[string]uint64),
+		flightCancels:     make(map[string]context.CancelFunc),
+		liquidity:         options.Liquidity,
 		feeds:             feeds,
 		tokenPools:        make(map[string][]string),
 		lateByToken:       make(map[string]map[string]struct{}),
-	}, nil
+	}
+	if options.Liquidity.Seeder != nil {
+		processor.seedResults = make(chan seedDelivery, max(64, processor.workers()*4))
+	}
+	return processor, nil
 }
 
 // Apply updates pool states, reprices the tokens they touch, then orients and
@@ -264,8 +311,10 @@ func (processor *Processor) Apply(ctx context.Context, block *streamv1.BlockEven
 	if err := ctx.Err(); err != nil {
 		return model.BlockOutput{}, err
 	}
+	clear(processor.publishLoss)
 	output := NewBlockOutput(block)
 	height := block.GetBlockHeight()
+	processor.currentHeight = height
 
 	touched := make(map[string]struct{})
 	learned := make(map[string]struct{})
@@ -280,18 +329,26 @@ func (processor *Processor) Apply(ctx context.Context, block *streamv1.BlockEven
 	}
 	past := processor.pastPrices(output.ChainID, ready, series, learned)
 	tables := make(map[string]struct{})
+	processor.rememberBlock(block)
+	processor.openHeight(height, block.GetBlockHash(), tables)
 	processor.applySnapshots(height, block, tables)
+	processor.wakeCLAMM(learned, tables)
 	processor.seedPools(height, ready, touched)
 	for _, trade := range block.GetTrades() {
 		processor.applyRange(height, trade, tables)
 		processor.checkSwap(height, trade, tables)
 		processor.observe(height, trade, touched)
 	}
+	if err := processor.seedOutstanding(ctx, height, block.GetBlockHash(), block, tables); err != nil {
+		return model.BlockOutput{}, err
+	}
 	migrated := processor.applyLaunchpad(height, block, touched)
 	processor.settleTables(height, tables, touched)
 	processor.applyBalances(height, block, touched)
+	processor.collectInvalidations(height, touched)
 	output.Prices = past.prices
 	output.Prices = append(output.Prices, processor.reprice(height, output, touched)...)
+	processor.finishShadow(block)
 
 	touchedCandles := make(map[candleKey]struct{})
 	replayed := processor.replay(height, &output, ready, past, touchedCandles)
@@ -324,6 +381,8 @@ func (processor *Processor) Apply(ctx context.Context, block *streamv1.BlockEven
 // Revert 把所有 journal 回滚到 rollbackTo，并重建派生索引（挂起交易、tick 表）。
 // 回滚低于已修剪的历史时返回 ErrReorgTooDeep。
 func (processor *Processor) Revert(_ context.Context, rollbackTo int64) error {
+	clear(processor.publishLoss)
+	processor.bumpEpoch()
 	if rollbackTo < processor.prunedThrough {
 		return fmt.Errorf("%w: rollback to %d, history starts after %d", ErrReorgTooDeep, rollbackTo, processor.prunedThrough)
 	}
@@ -338,11 +397,18 @@ func (processor *Processor) Revert(_ context.Context, rollbackTo int64) error {
 	processor.ticks.revert(rollbackTo)
 	processor.clamm.revert(rollbackTo)
 	processor.balances.revert(rollbackTo)
+	processor.pending.revert(rollbackTo)
+	processor.invalidations.revert(rollbackTo)
+	processor.poolMeta.revert(rollbackTo)
 	processor.staleRevertedSnapshots(rollbackTo)
+	processor.isolateActive(rollbackTo, nil)
 	processor.dropRevertedBalances(rollbackTo)
+	processor.dropRecentAbove(rollbackTo)
+	processor.revertShadow(rollbackTo)
 	processor.rebuildLate()
 	processor.rebuildTicks()
 	processor.rebuildBalances()
+	processor.rebuildCLAMM()
 	if !processor.reverted || rollbackTo < processor.revertTo {
 		processor.reverted, processor.revertTo = true, rollbackTo
 	}
@@ -385,6 +451,9 @@ func (processor *Processor) prune(block *streamv1.BlockEvent) {
 	processor.ticks.prune(through)
 	processor.clamm.prune(through)
 	processor.balances.prune(through)
+	processor.pending.prune(through)
+	processor.invalidations.prune(through)
+	processor.poolMeta.prune(through)
 	processor.prunedThrough = through
 }
 
@@ -454,7 +523,11 @@ func (processor *Processor) priceOf(token string) (tokenPrice, bool) {
 	if usd, ok := processor.anchorPrice(token); ok {
 		return tokenPrice{USD: usd, FromOracle: true}, true
 	}
-	return processor.prices.get(processor.options.Catalog.Canonical(token))
+	price, ok := processor.prices.get(processor.options.Catalog.Canonical(token))
+	if !ok || price.ExpiresAfter > 0 && processor.currentHeight > price.ExpiresAfter {
+		return tokenPrice{}, false
+	}
+	return price, true
 }
 
 // guard keeps a feed-backed token's price within OracleDeviation of its
@@ -497,7 +570,7 @@ func (processor *Processor) reprice(height int64, output model.BlockOutput, touc
 			}
 			current, exists := processor.prices.get(token)
 			if exists && current.Height == height && current.Via == candidate.Via &&
-				current.FromOracle == candidate.FromOracle && current.USD.Equal(candidate.USD) {
+				current.FromOracle == candidate.FromOracle && current.USD.Equal(candidate.USD) && current.ExpiresAfter == candidate.ExpiresAfter {
 				continue
 			}
 			processor.prices.set(height, token, candidate)
@@ -518,14 +591,18 @@ func (processor *Processor) reprice(height int64, output model.BlockOutput, touc
 		} else if price, ok := processor.prices.get(token); ok && price.Height == height {
 			value.PriceUSD, value.Source = price.USD, model.PriceSourceGraph
 			value.Hops, value.LiquidityUSD = price.Hops, price.LiquidityUSD
+			value.ExpiresAfter = price.ExpiresAfter
 			if price.FromOracle {
 				value.Source = model.PriceSourceAnchor
 			}
+		} else if _, lost := processor.publishLoss[token]; lost {
+			value.Source = model.PriceSourceUnknown
 		} else {
 			continue
 		}
 		prices = append(prices, value)
 	}
+	clear(processor.publishLoss)
 	return prices
 }
 
@@ -567,7 +644,7 @@ func (processor *Processor) bestQuote(height int64, token string) (tokenPrice, b
 		}
 		candidate := quoteCandidate{price: tokenPrice{
 			USD: relative.Mul(counterpart.USD).Round(precision), Hops: counterpart.Hops + 1,
-			Via: other, Pool: id, LiquidityUSD: liquidity, Height: height,
+			Via: other, Pool: id, LiquidityUSD: liquidity, Height: height, ExpiresAfter: counterpart.ExpiresAfter,
 		}}
 		if depth, ok := processor.pairDepth(id, state, 1-position); ok {
 			candidate.depthUSD, candidate.hasDepth = depth.Mul(counterpart.USD).Round(precision), true

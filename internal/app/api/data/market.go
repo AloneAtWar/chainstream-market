@@ -24,21 +24,39 @@ func NewMarketReader(data *Data) service.Reader { return &marketReader{db: data.
 func (reader *marketReader) LatestPrice(ctx context.Context, chainID uint64, token string) (model.TokenPrice, bool, error) {
 	var rows []chdb.TokenPriceRow
 	err := reader.db.WithContext(ctx).
-		Select("block_height, block_time, price_usd, toString(source) AS source, hops, liquidity_usd").
+		Select("block_height, block_time, price_usd, toString(source) AS source, hops, liquidity_usd, revision_height, expires_after").
 		Where("chain_id = ? AND token = ?", chainID, token).
-		Order("block_height DESC").Limit(1).Find(&rows).Error
+		Order("block_height DESC, revision_height DESC").Limit(1).Find(&rows).Error
 	if err != nil {
 		return model.TokenPrice{}, false, fmt.Errorf("clickhouse market: query price: %w", err)
 	}
 	if len(rows) == 0 {
 		return model.TokenPrice{}, false, nil
 	}
+	head, err := reader.chainHead(ctx, chainID)
+	if err != nil {
+		return model.TokenPrice{}, false, err
+	}
 	row := rows[0]
+	source := model.ParsePriceSource(row.Source)
+	// Unknown and expired rows are not a current price. Returning them as zero would look like $0.
+	if !model.PriceCurrent(source, row.ExpiresAfter, head) {
+		return model.TokenPrice{}, false, nil
+	}
 	return model.TokenPrice{
 		ChainID: chainID, Token: token, BlockHeight: row.BlockHeight, BlockTime: row.BlockTime,
-		PriceUSD: row.PriceUSD, Source: model.ParsePriceSource(row.Source), Hops: row.Hops,
-		LiquidityUSD: row.LiquidityUSD,
+		PriceUSD: row.PriceUSD, Source: source, Hops: row.Hops,
+		LiquidityUSD: row.LiquidityUSD, ExpiresAfter: row.ExpiresAfter,
 	}, true, nil
+}
+
+func (reader *marketReader) chainHead(ctx context.Context, chainID uint64) (int64, error) {
+	var head int64
+	err := reader.db.WithContext(ctx).Raw(`SELECT max(block_height) FROM blocks WHERE chain_id = ?`, chainID).Scan(&head).Error
+	if err != nil {
+		return 0, fmt.Errorf("clickhouse market: query chain head: %w", err)
+	}
+	return head, nil
 }
 
 func (reader *marketReader) Candles(ctx context.Context, query model.CandleQuery) ([]model.Candle, error) {

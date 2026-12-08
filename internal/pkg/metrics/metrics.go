@@ -77,6 +77,14 @@ var (
 	// WalletLabels 是最近一次汇总后各规则标签的钱包数。
 	WalletLabels = gaugeVec("wallet_labels", "Wallets carrying each rule label after the last refresh.", "chain", "label")
 
+	// LiquidityShadow counts one shadow comparison of a pool at a block.
+	// result is match, differ or unpaired.
+	// LiquidityShadow 统计一个池子在一个区块上的影子比对结果：match、differ 或 unpaired。
+	LiquidityShadow = counterVec("liquidity_shadow_samples_total", "Shadow comparisons of one pool at one block.", "chain", "result")
+	// LiquidityPending is how many pools are waiting for a seed read.
+	// LiquidityPending 是正在等待补读的池子数。
+	LiquidityPending = gaugeVec("liquidity_pending_reads", "Pools waiting for a seed read.", "chain")
+
 	// HTTPRequests counts market-api requests by route pattern and status.
 	HTTPRequests = counterVec("http_requests_total", "market-api requests, by route and status code.", "route", "code")
 	// HTTPSeconds is market-api request latency by route pattern.

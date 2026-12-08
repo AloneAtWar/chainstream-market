@@ -121,18 +121,31 @@ func (history *historyRepo) PriceHistory(ctx context.Context, chainID uint64, to
 		return nil, nil
 	}
 	var rows []struct {
-		Token       string
-		BlockHeight int64
-		PriceUSD    decimal.Decimal `gorm:"column:price_usd"`
-		Hops        uint8
+		Token        string
+		BlockHeight  int64
+		PriceUSD     decimal.Decimal `gorm:"column:price_usd"`
+		Hops         uint8
+		Source       string
+		ExpiresAfter int64
 	}
+	// One row per block: the highest revision_height. The row below `from`
+	// is the highest (block_height, revision_height) before the window.
 	err := history.db.WithContext(ctx).Raw(`
-		SELECT token, block_height, price_usd, hops
+		SELECT token, block_height,
+			argMax(price_usd, revision_height) AS price_usd,
+			argMax(hops, revision_height) AS hops,
+			argMax(toString(source), revision_height) AS source,
+			argMax(expires_after, revision_height) AS expires_after
 		FROM token_prices
 		WHERE chain_id = ? AND token IN ? AND block_height >= ? AND block_height <= ?
+		GROUP BY token, block_height
 		UNION ALL
-		SELECT token, max(block_height) AS block_height, argMax(price_usd, block_height) AS price_usd,
-			argMax(hops, block_height) AS hops
+		SELECT token,
+			argMax(block_height, (block_height, revision_height)) AS block_height,
+			argMax(price_usd, (block_height, revision_height)) AS price_usd,
+			argMax(hops, (block_height, revision_height)) AS hops,
+			argMax(toString(source), (block_height, revision_height)) AS source,
+			argMax(expires_after, (block_height, revision_height)) AS expires_after
 		FROM token_prices
 		WHERE chain_id = ? AND token IN ? AND block_height < ?
 		GROUP BY token
@@ -142,7 +155,10 @@ func (history *historyRepo) PriceHistory(ctx context.Context, chainID uint64, to
 	}
 	prices := make(map[string][]model.PricePoint)
 	for _, row := range rows {
-		prices[row.Token] = append(prices[row.Token], model.PricePoint{Height: row.BlockHeight, USD: row.PriceUSD, Hops: row.Hops})
+		prices[row.Token] = append(prices[row.Token], model.PricePoint{
+			Height: row.BlockHeight, USD: row.PriceUSD, Hops: row.Hops,
+			ExpiresAfter: row.ExpiresAfter, Invalid: row.Source == model.PriceSourceUnknown.String(),
+		})
 	}
 	for token, points := range prices {
 		slices.SortStableFunc(points, func(left, right model.PricePoint) int {

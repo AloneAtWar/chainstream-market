@@ -373,6 +373,7 @@ func (processor *Processor) derivedQuote(height int64, token string) (tokenPrice
 			}
 			best = tokenPrice{
 				USD: usd, Hops: cheapest.Hops + 1, Via: via, Pool: id, LiquidityUSD: liquidity, Height: height,
+				ExpiresAfter: cheapest.ExpiresAfter,
 			}
 			found = true
 		}
@@ -417,7 +418,7 @@ func (processor *Processor) balanceQuote(height int64, token string, best quoteC
 				}
 				candidate := quoteCandidate{price: tokenPrice{
 					USD: relative.Mul(counterpart.USD).Round(precision), Hops: counterpart.Hops + 1,
-					Via: counterToken, Pool: id, LiquidityUSD: liquidity, Height: height,
+					Via: counterToken, Pool: id, LiquidityUSD: liquidity, Height: height, ExpiresAfter: counterpart.ExpiresAfter,
 				}}
 				if edge := processor.edge(id, record, position, other); edge.hasDepth {
 					candidate.depthUSD, candidate.hasDepth = edge.depth.Mul(counterpart.USD).Round(precision), true

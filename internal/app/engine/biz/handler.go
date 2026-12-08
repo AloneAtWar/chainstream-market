@@ -131,14 +131,67 @@ func (handler *processorHandler) Restore(ctx context.Context, chainID uint64) (c
 		return handler.checkpoints.Load(ctx, chainID)
 	}
 	state, ok, err := handler.state.LoadState(ctx, chainID)
-	if err != nil || !ok {
+	if err != nil {
 		return chainsync.Checkpoint{}, false, err
+	}
+	if !ok {
+		return handler.restoreEmpty(ctx, chainID)
 	}
 	if err := handler.stateful.Restore(state); err != nil {
 		return chainsync.Checkpoint{}, false, fmt.Errorf("restore state: %w", err)
 	}
+	// Drop output written after the committed checkpoint. A crash can insert
+	// token_prices and exit before the blocks row, which loadWritten would miss.
+	if err := handler.output.Rewind(ctx, chainID, state.Checkpoint.Height); err != nil {
+		return chainsync.Checkpoint{}, false, fmt.Errorf("rewind uncommitted output: %w", err)
+	}
+	if restored, ok := handler.processor.(interface{ AfterRestore(int64) }); ok {
+		restored.AfterRestore(state.Checkpoint.Height)
+		// Isolation has to be visible to PostgreSQL readers before the next
+		// block. Leaving it in memory keeps /liquidity on the old snapshot.
+		delta, err := handler.stateful.TakeDelta()
+		if err != nil {
+			return chainsync.Checkpoint{}, false, fmt.Errorf("take restore isolation: %w", err)
+		}
+		if len(delta.Entries) > 0 || len(delta.Undo) > 0 || delta.Reverted {
+			if err := handler.state.Commit(ctx, state.Checkpoint, delta); err != nil {
+				return chainsync.Checkpoint{}, false, fmt.Errorf("commit restore isolation: %w", err)
+			}
+		}
+	}
 	handler.logger.Info("state restored", "entries", len(state.Entries), "undo", len(state.Undo))
 	return state.Checkpoint, true, nil
+}
+
+// restoreEmpty either refuses to replay over existing output, or saves the
+// offset -1 checkpoint a new chain rewinds against if the first block crashes.
+func (handler *processorHandler) restoreEmpty(ctx context.Context, chainID uint64) (chainsync.Checkpoint, bool, error) {
+	hasRows, err := handler.output.HasRows(ctx, chainID)
+	if err != nil {
+		return chainsync.Checkpoint{}, false, err
+	}
+	if hasRows {
+		return chainsync.Checkpoint{}, false, fmt.Errorf(
+			"engine: chain %d has clickhouse output but no postgres checkpoint; restore the paired backup instead of replaying", chainID)
+	}
+	checkpoint := chainsync.Checkpoint{ChainID: chainID, Offset: -1}
+	if err := handler.state.Commit(ctx, checkpoint, StateDelta{}); err != nil {
+		return chainsync.Checkpoint{}, false, fmt.Errorf("save genesis checkpoint: %w", err)
+	}
+	if err := handler.output.Rewind(ctx, chainID, checkpoint.Height); err != nil {
+		return chainsync.Checkpoint{}, false, fmt.Errorf("rewind uncommitted output: %w", err)
+	}
+	handler.logger.Info("saved genesis checkpoint", "chain_id", chainID)
+	return checkpoint, true, nil
+}
+
+// RevertUnapplied forwards a revert that did not move the checkpoint, so a
+// read started for the old branch cannot land on the new one.
+func (handler *processorHandler) RevertUnapplied(ctx context.Context, rollbackTo int64) error {
+	if reverter, ok := handler.processor.(chainsync.UnappliedReverter); ok {
+		return reverter.RevertUnapplied(ctx, rollbackTo)
+	}
+	return nil
 }
 
 func (handler *processorHandler) Apply(ctx context.Context, block *streamv1.BlockEvent) error {

@@ -91,6 +91,22 @@ type TokenPrice struct {
 	Hops uint8
 	// LiquidityUSD is the liquidity of the pool the price came through.
 	LiquidityUSD decimal.Decimal
+	// ExpiresAfter is the last height this price may be used at. Zero means
+	// it stays current until a later row replaces it.
+	// ExpiresAfter 是该报价还能使用的最后高度。0 表示直到后续行替换它之前一直有效。
+	ExpiresAfter int64
+}
+
+// PriceCurrent reports whether source at expiresAfter is still a price at
+// head. Unknown is not a price. A positive expiresAfter is over once head
+// moves past it.
+// PriceCurrent 判断这条报价在链头 head 是否还有效。unknown 不是报价。
+// expiresAfter 大于 0 且链头已经超过它时，报价过期。
+func PriceCurrent(source PriceSource, expiresAfter, head int64) bool {
+	if source == PriceSourceUnknown {
+		return false
+	}
+	return expiresAfter <= 0 || head <= expiresAfter
 }
 
 // CandleSubject says whether a candle aggregates one pool or a whole token.

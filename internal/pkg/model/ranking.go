@@ -17,13 +17,26 @@ type TokenActivity struct {
 	Close decimal.Decimal
 }
 
-// TokenQuote is a token's latest USD price.
+// TokenQuote is a token's latest USD price. Invalid means the latest row
+// withdrew the price: PriceUSD is ignored and the height is kept so a reorg
+// can put the old price back.
+// TokenQuote 是代币的最新 USD 报价。Invalid 表示最新一行撤销了报价：忽略 PriceUSD，
+// 但保留高度，重组撤销失效后才能把旧价找回来。
 type TokenQuote struct {
 	Token        string
 	PriceUSD     decimal.Decimal
 	LiquidityUSD decimal.Decimal
 	BlockHeight  int64
 	BlockTime    time.Time
+	// ExpiresAfter is the last height at which the quote is valid. Zero means
+	// the quote does not expire at a fixed height.
+	// ExpiresAfter 是报价仍然有效的最后高度。零表示没有固定过期高度。
+	ExpiresAfter int64
+	// RevisionHeight is the block that wrote the row. It is above BlockHeight
+	// when a later block recomputed an older price.
+	// RevisionHeight 是写出这一行的区块。迟到重算时它高于 BlockHeight。
+	RevisionHeight int64
+	Invalid        bool
 }
 
 // RankingRefresh replaces one chain's market columns in the rankings.

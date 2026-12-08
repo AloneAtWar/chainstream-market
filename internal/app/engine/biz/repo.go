@@ -33,6 +33,10 @@ type Output interface {
 	// Rewind removes everything written above rollbackTo and restores
 	// running aggregates, such as open candles, to their state at that height.
 	Rewind(ctx context.Context, chainID uint64, rollbackTo int64) error
+	// HasRows reports whether chainID has any stored output, including a
+	// partial write that never finished its block row.
+	// HasRows 报告该链是否已有输出，包括还没写完 blocks 行的半截写入。
+	HasRows(ctx context.Context, chainID uint64) (bool, error)
 }
 
 // History reads what earlier blocks stored: ch-loader's raw trades and

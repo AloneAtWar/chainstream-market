@@ -92,6 +92,52 @@ message Market {
   // whose quote raised starts near zero; 0 lets every curve trade price its
   // token and join its candles.
   double curve_min_liquidity_usd = 14;
+  // liquidity moves Uniswap V3 tick seeding into market-engine.
+  // off keeps upstream snapshots. shadow compares an in-process read and
+  // writes no new state. active replaces upstream snapshots inside
+  // active_ranges, or from cutover_height when no range is set.
+  Liquidity liquidity = 15;
+}
+
+// Liquidity configures built-in CLAMM seeding. active requires
+// state.driver postgres so a restart keeps pending reads.
+message Liquidity {
+  // mode is off, shadow or active.
+  string mode = 1;
+  // cutover_height is the shorthand range [cutover_height, +inf) for
+  // uniswap_v3 when active_ranges is empty.
+  int64 cutover_height = 2;
+  repeated ActiveRange active_ranges = 3;
+  // sync_call_budget is how many RPC calls one block may spend seeding.
+  // A pool that needs more is read in the background. 0 means 256.
+  int32 sync_call_budget = 4;
+  // replay_window is how many recent blocks a late seed can replay. 0 means 64.
+  int32 replay_window = 5;
+  // background_workers caps in-process reads of pools over the sync budget.
+  // 0 means 2.
+  int32 background_workers = 6;
+  // chains overrides mode for one chain name. Other chains keep the outer mode,
+  // so one chain can be the shadow or active pilot.
+  repeated ChainLiquidity chains = 7;
+  // sync_timeout bounds the synchronous seed calls of one block. 0 means 2s.
+  google.protobuf.Duration sync_timeout = 8;
+}
+
+// ChainLiquidity is one chain's seeding mode. Empty fields inherit the outer
+// liquidity settings.
+message ChainLiquidity {
+  string chain = 1;
+  string mode = 2;
+  int64 cutover_height = 3;
+  repeated ActiveRange active_ranges = 4;
+}
+
+// ActiveRange is one inclusive-exclusive height span where built-in seeding
+// replaces upstream snapshots. to_height 0 means unbounded.
+message ActiveRange {
+  string protocol = 1;
+  int64 from_height = 2;
+  int64 to_height = 3;
 }
 
 message DepthBand {

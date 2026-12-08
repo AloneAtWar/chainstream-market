@@ -70,6 +70,13 @@ func (memory *Memory) Rewind(_ context.Context, chainID uint64, rollbackTo int64
 	return nil
 }
 
+// HasRows 报告该链在内存里是否还有输出块。
+func (memory *Memory) HasRows(_ context.Context, chainID uint64) (bool, error) {
+	memory.mu.RLock()
+	defer memory.mu.RUnlock()
+	return len(memory.blocks[chainID]) > 0, nil
+}
+
 // Blocks returns the stored outputs for chainID in height order.
 func (memory *Memory) Blocks(chainID uint64) []model.BlockOutput {
 	memory.mu.RLock()

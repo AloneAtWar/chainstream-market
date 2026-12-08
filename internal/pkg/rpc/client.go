@@ -25,6 +25,7 @@ import (
 	evmsdkimpl "github.com/AloneAtWar/oh-my-blockchain/chain/evm/sdk/impl"
 	"github.com/AloneAtWar/oh-my-blockchain/chain/evm/sdk/multicall"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/go-kratos/kratos/v2/middleware"
 
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/asset"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/contract/erc20"
@@ -41,6 +42,10 @@ type Options struct {
 	// BatchSize caps the eth_calls sent in one JSON-RPC batch; zero keeps
 	// the SDK's default.
 	BatchSize int
+	// BatchConcurrency limits concurrent JSON-RPC batches; zero keeps the SDK default.
+	BatchConcurrency int
+	// FastFailRateLimit converts HTTP 429 responses into ErrRateLimited.
+	FastFailRateLimit bool
 	// Timeout bounds each HTTP request; zero uses 30 seconds.
 	Timeout time.Duration
 	// Logger receives the SDK's logs; nil uses slog.Default.
@@ -78,11 +83,15 @@ func New(options Options) (*Client, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	middlewares := []middleware.Middleware{requestMetrics(options.Chain)}
+	if options.FastFailRateLimit {
+		middlewares = append(middlewares, rateLimitMiddleware)
+	}
 	sdk, err := evmsdkimpl.NewEvmSdk(evm.ChainType(options.ChainID), options.URL,
 		evmsdkimpl.WithHTTPClient(&http.Client{Timeout: timeout}),
 		evmsdkimpl.WithLogger(kratosLogger{logger: logger.With("component", "evmsdk")}),
-		evmsdkimpl.WithMiddlewares(requestMetrics(options.Chain)),
-		evmsdkimpl.WithMethodBatching(evmsdkimpl.OpCallContract, options.BatchSize, 0),
+		evmsdkimpl.WithMiddlewares(middlewares...),
+		evmsdkimpl.WithMethodBatching(evmsdkimpl.OpCallContract, options.BatchSize, options.BatchConcurrency),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("rpc: %w", err)
@@ -210,6 +219,28 @@ func decodeBalances(results [][]byte, block Block) []Balance {
 	}
 	return balances
 }
+
+// LatestHead reads the node's latest block height and hash.
+// LatestHead 读取节点当前链头的高度和哈希。
+func (client *Client) LatestHead(ctx context.Context) (Block, error) {
+	reader, ok := client.sdk.(evmsdk.BlockHeadReader)
+	if !ok {
+		return Block{}, fmt.Errorf("rpc: %T cannot read block heads", client.sdk)
+	}
+	head, err := reader.GetBlockHeadByTag(ctx, evmsdk.LatestBlockNumber)
+	if err != nil {
+		return Block{}, err
+	}
+	if head.Hash == (common.Hash{}) {
+		return Block{}, errors.New("rpc: latest block has no hash")
+	}
+	return Block{Height: head.Number, Hash: strings.ToLower(head.Hash.Hex())}, nil
+}
+
+// Caller returns the SDK caller. A seeder wraps it so every round of a read
+// sends the same EIP-1898 block hash.
+// Caller 返回 SDK 调用器。播种器在外面套一层，让同一次读取的每一轮都带上同一个区块哈希。
+func (client *Client) Caller() evmsdk.ContractCaller { return client.sdk }
 
 func (client *Client) latestHead(ctx context.Context, block Block) (evmsdk.BlockHead, error) {
 	reader, ok := client.sdk.(evmsdk.BlockHeadReader)

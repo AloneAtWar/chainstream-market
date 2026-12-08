@@ -111,13 +111,20 @@ func (retention Retention) coldRule(column string) string {
 	return days(column, retention.ColdAfterDays) + " TO VOLUME '" + retention.ColdVolume + "'"
 }
 
-// latest sets each column to its value at the highest version.
+// latest sets each column to its value at the highest version, and the
+// version column to that maximum.
 func latest(version string, columns ...string) string {
-	sets := make([]string, 0, len(columns)+1)
+	return latestColumns(version, columns...) + fmt.Sprintf(", %s = max(%s)", version, version)
+}
+
+// latestColumns sets each column to its value at version. version may be a
+// tuple, so it is not assigned back.
+func latestColumns(version string, columns ...string) string {
+	sets := make([]string, 0, len(columns))
 	for _, column := range columns {
 		sets = append(sets, fmt.Sprintf("%s = argMax(%s, %s)", column, column, version))
 	}
-	return strings.Join(append(sets, fmt.Sprintf("%s = max(%s)", version, version)), ", ")
+	return strings.Join(sets, ", ")
 }
 
 // EngineTTL returns the rules for market-engine's tables. blocks keeps
@@ -125,9 +132,12 @@ func latest(version string, columns ...string) string {
 func (retention Retention) EngineTTL() []TableTTL {
 	prices := retention.deleteRules("block_time", 0)
 	if retention.TokenPriceRollupDays > 0 {
+		// price_version is the stored (block_height, revision_height) key.
+		// argMax's second argument has to be that column. A tuple expression
+		// is not in the part and breaks MODIFY TTL on ClickHouse 25.8.
 		prices = append(prices, days("block_time", retention.TokenPriceRollupDays)+
-			" GROUP BY chain_id, token SET block_time = max(block_time), "+
-			latest("block_height", "price_usd", "source", "hops", "liquidity_usd", "revision_height"))
+			" GROUP BY chain_id, token SET "+
+			latest("price_version", "block_time", "price_usd", "source", "hops", "liquidity_usd", "expires_after", "revision_height", "block_height"))
 	}
 	candles := retention.deleteRules("open_time", 0)
 	if retention.CandleCompactDays > 0 {
@@ -168,6 +178,58 @@ func (retention Retention) RawTTL() []TableTTL {
 // ClickHouse writes before SETTINGS.
 var tableTTL = regexp.MustCompile(`\) TTL (.*?)(?: SETTINGS |$)`)
 
+// columnNeedsMaterialize reports whether ClickHouse can MATERIALIZE the
+// column. A column created without a default expression, such as
+// revision_height on the original token_prices table, rejects the statement.
+// columnNeedsMaterialize 表示这一列能否执行 MATERIALIZE。建表时没有默认表达式的列
+// （例如最初的 revision_height）执行这条语句会直接报错。
+func columnNeedsMaterialize(defaultKind string) bool {
+	return defaultKind == "DEFAULT" || defaultKind == "MATERIALIZED"
+}
+
+// MaterializeColumns writes defaulted columns into existing parts before a
+// TTL rule may name them. Columns stored without a default are left alone.
+// MaterializeColumns 把带默认值的列写进已有 part。没有默认表达式的列会跳过。
+func MaterializeColumns(ctx context.Context, db *gorm.DB, table string, columns ...string) error {
+	for _, column := range columns {
+		var kind string
+		err := db.WithContext(ctx).Raw(`SELECT default_kind FROM system.columns
+			WHERE database = currentDatabase() AND table = ? AND name = ?`, table, column).Row().Scan(&kind)
+		if err != nil {
+			return fmt.Errorf("clickhouse: read %s.%s default: %w", table, column, err)
+		}
+		if !columnNeedsMaterialize(kind) {
+			continue
+		}
+		statement := fmt.Sprintf("ALTER TABLE %s MATERIALIZE COLUMN %s SETTINGS mutations_sync = 2", table, column)
+		if err := db.WithContext(ctx).Exec(statement).Error; err != nil {
+			return fmt.Errorf("clickhouse: materialize %s.%s: %w", table, column, err)
+		}
+	}
+	return nil
+}
+
+// applyLightweightDeletes merges away delete masks before MODIFY TTL.
+// ClickHouse 25.8 rejects the TTL mutation while a part still has one.
+// applyLightweightDeletes 在修改 TTL 之前合并掉轻量删除标记。
+// ClickHouse 25.8 会在分片仍带删除标记时拒绝这条 TTL 变更。
+func applyLightweightDeletes(ctx context.Context, db *gorm.DB, table string) error {
+	var marked int64
+	err := db.WithContext(ctx).Raw(`SELECT count() FROM system.parts
+		WHERE database = currentDatabase() AND table = ? AND active AND has_lightweight_delete`, table).Row().Scan(&marked)
+	if err != nil {
+		return fmt.Errorf("clickhouse: read %s lightweight deletes: %w", table, err)
+	}
+	if marked == 0 {
+		return nil
+	}
+	statement := fmt.Sprintf("OPTIMIZE TABLE %s FINAL", table)
+	if err := db.WithContext(ctx).Exec(statement).Error; err != nil {
+		return fmt.Errorf("clickhouse: apply lightweight deletes on %s: %w", table, err)
+	}
+	return nil
+}
+
 // ApplyTTL gives each table retention's storage policy and its TTL rules,
 // or removes its TTL when it has no rules. A table whose TTL already matches
 // is left alone: changing a TTL rewrites the table's parts in the background.
@@ -199,6 +261,14 @@ func ApplyTTL(ctx context.Context, db *gorm.DB, retention Retention, ttls []Tabl
 		}
 		if same {
 			continue
+		}
+		if ttl.Table == "token_prices" && want != "" && retention.TokenPriceRollupDays > 0 {
+			if err := MaterializeColumns(ctx, db, ttl.Table, "revision_height", "expires_after", "price_version"); err != nil {
+				return err
+			}
+			if err := applyLightweightDeletes(ctx, db, ttl.Table); err != nil {
+				return err
+			}
 		}
 		statement := "ALTER TABLE " + ttl.Table + " REMOVE TTL"
 		if want != "" {

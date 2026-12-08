@@ -12,6 +12,7 @@ import (
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/model"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/source"
 	streamv1 "github.com/AloneAtWar/chainstream-market/proto/stream/v1"
+	"github.com/shopspring/decimal"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -265,6 +266,101 @@ func TestHandlerRestoresPersistedState(t *testing.T) {
 	}
 }
 
+func TestRestoreRewindsOutputAboveTheCheckpoint(t *testing.T) {
+	memory := NewMemory()
+	if err := memory.Save(context.Background(), chainsync.Checkpoint{ChainID: handlerChainID, Offset: 1, Height: 100, Hash: "a100"}); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	if err := memory.WriteBlock(context.Background(), model.BlockOutput{ChainID: handlerChainID, Height: 100, Hash: "a100"}); err != nil {
+		t.Fatalf("WriteBlock(100) error = %v", err)
+	}
+	if err := memory.WriteBlock(context.Background(), model.BlockOutput{ChainID: handlerChainID, Height: 101, Hash: "partial"}); err != nil {
+		t.Fatalf("WriteBlock(101) error = %v", err)
+	}
+	handler, err := NewHandler(HandlerOptions{ChainID: handlerChainID, Processor: &countingProcessor{}, Output: memory, State: memory})
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+	if _, _, err := handler.Restore(context.Background(), handlerChainID); err != nil {
+		t.Fatalf("Restore() error = %v", err)
+	}
+	blocks := memory.Blocks(handlerChainID)
+	if len(blocks) != 1 || blocks[0].Height != 100 || blocks[0].Hash != "a100" {
+		t.Fatalf("blocks after rewind = %+v, want committed block 100 only", blocks)
+	}
+}
+
+func TestRestoreRefusesOutputWithoutACheckpoint(t *testing.T) {
+	memory := NewMemory()
+	if err := memory.WriteBlock(context.Background(), model.BlockOutput{ChainID: handlerChainID, Height: 100, Hash: "orphan"}); err != nil {
+		t.Fatalf("WriteBlock() error = %v", err)
+	}
+	handler, err := NewHandler(HandlerOptions{ChainID: handlerChainID, Processor: &countingProcessor{}, Output: memory, State: memory})
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+	_, _, err = handler.Restore(context.Background(), handlerChainID)
+	if err == nil || !strings.Contains(err.Error(), "paired backup") {
+		t.Fatalf("Restore() error = %v", err)
+	}
+}
+
+// rowsOnlyOutput models a ClickHouse write that did not reach the blocks row.
+// HasRows must still stop a replay when the PostgreSQL checkpoint is absent.
+type rowsOnlyOutput struct {
+	*Memory
+}
+
+func (rowsOnlyOutput) HasRows(context.Context, uint64) (bool, error) { return true, nil }
+
+func TestRestoreSavesGenesisBeforeFirstBlockAndRewindsPartialOutput(t *testing.T) {
+	state := NewMemory()
+	output := NewMemory()
+	first, err := NewHandler(HandlerOptions{
+		ChainID: handlerChainID, Processor: &countingProcessor{}, Output: output, State: state,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+	checkpoint, ok, err := first.Restore(context.Background(), handlerChainID)
+	if err != nil || !ok || checkpoint.Offset != -1 || checkpoint.Height != 0 {
+		t.Fatalf("initial Restore() = %+v, %v, %v", checkpoint, ok, err)
+	}
+	writeErr := output.WriteBlock(context.Background(), model.BlockOutput{ChainID: handlerChainID, Height: 100, Hash: "partial"})
+	if writeErr != nil {
+		t.Fatalf("WriteBlock() error = %v", writeErr)
+	}
+
+	second, err := NewHandler(HandlerOptions{
+		ChainID: handlerChainID, Processor: &countingProcessor{}, Output: output, State: state,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+	checkpoint, ok, err = second.Restore(context.Background(), handlerChainID)
+	if err != nil || !ok || checkpoint.Offset != -1 {
+		t.Fatalf("restart Restore() = %+v, %v, %v", checkpoint, ok, err)
+	}
+	if blocks := output.Blocks(handlerChainID); len(blocks) != 0 {
+		t.Fatalf("partial output after restart = %+v", blocks)
+	}
+}
+
+func TestRestoreBlocksClickHouseHistoryWithoutPostgresCheckpoint(t *testing.T) {
+	state := NewMemory()
+	output := rowsOnlyOutput{Memory: NewMemory()}
+	handler, err := NewHandler(HandlerOptions{
+		ChainID: handlerChainID, Processor: &countingProcessor{}, Output: output, State: state,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+	_, ok, err := handler.Restore(context.Background(), handlerChainID)
+	if ok || err == nil || !strings.Contains(err.Error(), "paired backup") {
+		t.Fatalf("Restore() = ok %v, error %v", ok, err)
+	}
+}
+
 func TestNewHandlerRequiresStatefulProcessorForState(t *testing.T) {
 	memory := NewMemory()
 	if _, err := NewHandler(HandlerOptions{ChainID: handlerChainID, Processor: HeaderProcessor{}, Output: memory, State: memory}); err == nil {
@@ -272,5 +368,97 @@ func TestNewHandlerRequiresStatefulProcessorForState(t *testing.T) {
 	}
 	if _, err := NewHandler(HandlerOptions{ChainID: handlerChainID, Output: memory, Checkpoints: memory}); err == nil {
 		t.Fatal("NewHandler() without a processor error = nil")
+	}
+}
+
+type revisionPriceRow struct {
+	token            string
+	height, revision int64
+}
+
+type priceCrashOutput struct {
+	*Memory
+	prices []revisionPriceRow
+}
+
+func (output *priceCrashOutput) WriteBlock(ctx context.Context, block model.BlockOutput) error {
+	for _, price := range block.Prices {
+		output.prices = append(output.prices, revisionPriceRow{token: price.Token, height: price.BlockHeight, revision: block.Height})
+	}
+	return output.Memory.WriteBlock(ctx, block)
+}
+
+func (output *priceCrashOutput) Rewind(ctx context.Context, chainID uint64, rollbackTo int64) error {
+	kept := output.prices[:0]
+	for _, row := range output.prices {
+		if row.revision <= rollbackTo {
+			kept = append(kept, row)
+		}
+	}
+	output.prices = kept
+	return output.Memory.Rewind(ctx, chainID, rollbackTo)
+}
+
+func (output *priceCrashOutput) HasRows(ctx context.Context, chainID uint64) (bool, error) {
+	if len(output.prices) > 0 {
+		return true, nil
+	}
+	return output.Memory.HasRows(ctx, chainID)
+}
+
+type priceCrashProcessor struct{ countingProcessor }
+
+func (processor *priceCrashProcessor) Apply(ctx context.Context, block *streamv1.BlockEvent) (model.BlockOutput, error) {
+	if _, err := processor.countingProcessor.Apply(ctx, block); err != nil {
+		return model.BlockOutput{}, err
+	}
+	output := NewBlockOutput(block)
+	output.Prices = []model.TokenPrice{{
+		ChainID: block.GetChainId(), Token: "0xmeme", BlockHeight: block.GetBlockHeight(),
+		BlockTime: output.BlockTime, PriceUSD: decimal.NewFromInt(1), Source: model.PriceSourceGraph,
+	}}
+	return output, nil
+}
+
+func TestRestoreRewindsTokenPricesOnlyCrashBeforeReplay(t *testing.T) {
+	ctx := context.Background()
+	state := NewMemory()
+	checkpoint := chainsync.Checkpoint{ChainID: handlerChainID, Offset: 4, Height: 104, Hash: "a104"}
+	if err := state.Commit(ctx, checkpoint, StateDelta{}); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	output := &priceCrashOutput{Memory: NewMemory()}
+	committed := model.BlockOutput{
+		ChainID: handlerChainID, Height: 104, Hash: "a104",
+		Prices: []model.TokenPrice{{ChainID: handlerChainID, Token: "0xcommitted", BlockHeight: 104}},
+	}
+	if err := output.WriteBlock(ctx, committed); err != nil {
+		t.Fatalf("WriteBlock(104) error = %v", err)
+	}
+	// The crash wrote token_prices at revision 105 and stopped before blocks.
+	output.prices = append(output.prices, revisionPriceRow{token: "0xpartial", height: 105, revision: 105})
+	if blocks := output.Blocks(handlerChainID); len(blocks) != 1 || blocks[0].Height != 104 {
+		t.Fatalf("crash fixture blocks = %+v", blocks)
+	}
+	processor := &priceCrashProcessor{}
+	handler, err := NewHandler(HandlerOptions{ChainID: handlerChainID, Processor: processor, Output: output, State: state})
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+	if _, _, err := handler.Restore(ctx, handlerChainID); err != nil {
+		t.Fatalf("Restore() error = %v", err)
+	}
+	if err := handler.Apply(ctx, headerBlock(105, "a105", "a104").GetBlock()); err != nil {
+		t.Fatalf("Apply(105) error = %v", err)
+	}
+	counts := make(map[[2]int64]int)
+	for _, row := range output.prices {
+		counts[[2]int64{row.height, row.revision}]++
+	}
+	if got := counts[[2]int64{105, 105}]; got != 1 {
+		t.Fatalf("(105, 105) token_prices rows = %d, want 1; all rows = %+v", got, output.prices)
+	}
+	if got := counts[[2]int64{104, 104}]; got != 1 {
+		t.Fatalf("committed (104, 104) rows = %d, want 1", got)
 	}
 }

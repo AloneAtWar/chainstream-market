@@ -234,6 +234,9 @@ func TestMigrateAddsRevisionHeight(t *testing.T) {
 	if err := store.db.WithContext(ctx).Exec("ALTER TABLE trades DROP INDEX IF EXISTS trades_revision").Error; err != nil {
 		t.Fatalf("drop trades index: %v", err)
 	}
+	if err := store.db.WithContext(ctx).Exec("ALTER TABLE token_prices DROP COLUMN IF EXISTS price_version").Error; err != nil {
+		t.Fatalf("drop token_prices price_version: %v", err)
+	}
 	for _, table := range []string{"trades", "token_prices"} {
 		if err := store.db.WithContext(ctx).Exec("ALTER TABLE " + table + " DROP COLUMN revision_height").Error; err != nil {
 			t.Fatalf("drop %s column: %v", table, err)
@@ -260,5 +263,68 @@ func TestMigrateAddsRevisionHeight(t *testing.T) {
 	}
 	if got := count(t, store, "token_prices"); got != 1 {
 		t.Fatalf("token prices = %d, want 1 row at 100", got)
+	}
+}
+
+func TestHasRowsAndRewindHandleTokenPricesOnlyCrash(t *testing.T) {
+	ctx := context.Background()
+	store, _ := openTestStore(t)
+	if found, err := store.HasRows(ctx, 1); err != nil || found {
+		t.Fatalf("empty HasRows() = %t, %v", found, err)
+	}
+	partial := testOutput(105, "0.12").Prices[0]
+	if err := chdb.Insert(ctx, store.db, &[]chdb.TokenPriceRow{{
+		ChainID: 1, Token: partial.Token, BlockHeight: 105, BlockTime: partial.BlockTime,
+		PriceUSD: partial.PriceUSD, Source: partial.Source.String(), RevisionHeight: 105,
+	}}); err != nil {
+		t.Fatalf("insert partial token_prices: %v", err)
+	}
+	if got := count(t, store, "blocks"); got != 0 {
+		t.Fatalf("partial crash wrote %d blocks rows", got)
+	}
+	if found, err := store.HasRows(ctx, 1); err != nil || !found {
+		t.Fatalf("token_prices-only HasRows() = %t, %v, want true", found, err)
+	}
+	if found, err := store.HasRows(ctx, 2); err != nil || found {
+		t.Fatalf("other chain HasRows() = %t, %v", found, err)
+	}
+	for _, block := range []model.BlockOutput{testOutput(100, "0.03"), testOutput(101, "0.06")} {
+		if err := store.WriteBlock(ctx, block); err != nil {
+			t.Fatalf("WriteBlock(%d) error = %v", block.Height, err)
+		}
+	}
+	if err := store.Rewind(ctx, 1, 100); err != nil {
+		t.Fatalf("Rewind(100) error = %v", err)
+	}
+	assertCounts(t, store, 1)
+	if got := count(t, store, "blocks"); got != 1 {
+		t.Fatalf("committed blocks after rewind = %d, want 1", got)
+	}
+	if err := store.WriteBlock(ctx, testOutput(105, "0.12")); err != nil {
+		t.Fatalf("replay WriteBlock(105) error = %v", err)
+	}
+	var pairs uint64
+	if err := store.db.WithContext(ctx).Raw(`SELECT count() FROM token_prices
+		WHERE chain_id = 1 AND block_height = 105 AND revision_height = 105`).Row().Scan(&pairs); err != nil {
+		t.Fatalf("count replayed token_prices: %v", err)
+	}
+	if pairs != 1 {
+		t.Fatalf("(105, 105) token_prices rows = %d, want 1", pairs)
+	}
+	// A no-op Rewind at or above the written head must not issue lightweight DELETEs
+	// that rewrite active ClickHouse parts.
+	if err := store.db.WithContext(ctx).Exec("OPTIMIZE TABLE blocks FINAL").Error; err != nil {
+		t.Fatalf("optimize blocks: %v", err)
+	}
+	if err := store.Rewind(ctx, 1, 105); err != nil {
+		t.Fatalf("no-op Rewind(105) error = %v", err)
+	}
+	var marked uint64
+	if err := store.db.WithContext(ctx).Raw(`SELECT count() FROM system.parts
+		WHERE database = currentDatabase() AND table = 'blocks' AND active AND has_lightweight_delete`).Row().Scan(&marked); err != nil {
+		t.Fatalf("count lightweight deletes on blocks: %v", err)
+	}
+	if marked != 0 {
+		t.Fatalf("no-op Rewind(105) created %d lightweight-delete parts on blocks, want 0", marked)
 	}
 }

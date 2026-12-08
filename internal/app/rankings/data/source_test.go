@@ -13,6 +13,32 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+func TestQuoteMarkKeepsALateRevisionVisible(t *testing.T) {
+	head := time.Date(2026, 3, 12, 0, 0, 0, 0, time.UTC)
+	quote := model.TokenQuote{BlockHeight: 50, BlockTime: rankingBase, RevisionHeight: 200}
+	height, pricedAt := quoteMark(quote, head)
+	if height != 200 || !pricedAt.Equal(head) {
+		t.Fatalf("mark = %d %s", height, pricedAt)
+	}
+	quote.RevisionHeight = 50
+	height, pricedAt = quoteMark(quote, head)
+	if height != 50 || !pricedAt.Equal(rankingBase) {
+		t.Fatalf("current mark = %d %s", height, pricedAt)
+	}
+}
+
+func TestQuoteMarkKeepsAnExpiredQuoteVisibleAtTheExpiryBoundary(t *testing.T) {
+	head := time.Date(2026, 3, 12, 0, 0, 0, 0, time.UTC)
+	quote := model.TokenQuote{
+		BlockHeight: 50, RevisionHeight: 40, ExpiresAfter: 100,
+		BlockTime: rankingBase, Invalid: true,
+	}
+	height, pricedAt := quoteMark(quote, head)
+	if height != 101 || !pricedAt.Equal(head) {
+		t.Fatalf("mark = %d %s, want 101 %s", height, pricedAt, head)
+	}
+}
+
 var rankingBase = time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC)
 
 func rankingBlock(height int64, at time.Duration, prices []model.TokenPrice, candles []model.Candle) model.BlockOutput {
@@ -189,5 +215,78 @@ func assertDecimalEqual(t *testing.T, got decimal.Decimal, want string) {
 	t.Helper()
 	if !got.Equal(decimal.RequireFromString(want)) {
 		t.Fatalf("value = %s, want %s", got, want)
+	}
+}
+
+func TestLatestQuotesIncrementalInvalidationExpiryRecoveryAndReorg(t *testing.T) {
+	ctx := context.Background()
+	store := openSource(t)
+	valid := tokenPrice("0xinvalid", "1", "1000")
+	expiring := tokenPrice("0xexpiring", "2", "2000")
+	expiring.ExpiresAfter = 51
+	previouslyExpiring := tokenPrice("0xrecovered", "3", "3000")
+	previouslyExpiring.ExpiresAfter = 40
+	recovered := tokenPrice("0xrecovered", "4", "4000")
+	recovered.ExpiresAfter = 0
+	invalidated := model.TokenPrice{Token: "0xinvalid", Source: model.PriceSourceUnknown}
+	blocks := []model.BlockOutput{
+		rankingBlock(10, 10*time.Hour, []model.TokenPrice{valid}, nil),
+		rankingBlock(20, 20*time.Hour, []model.TokenPrice{expiring}, nil),
+		rankingBlock(25, 25*time.Hour, []model.TokenPrice{previouslyExpiring}, nil),
+		rankingBlock(50, 50*time.Hour, nil, nil),
+		rankingBlock(51, 51*time.Hour, []model.TokenPrice{invalidated}, nil),
+		rankingBlock(60, 60*time.Hour, []model.TokenPrice{recovered}, nil),
+	}
+	for _, block := range blocks {
+		if err := chdb.InsertBlock(ctx, store.db, block); err != nil {
+			t.Fatalf("InsertBlock(%d) error = %v", block.Height, err)
+		}
+	}
+	since := rankingBase.Add(50 * time.Hour)
+	quotes, err := store.LatestQuotes(ctx, 1, since, []string{"0xexpiring"})
+	if err != nil {
+		t.Fatalf("LatestQuotes() error = %v", err)
+	}
+	byToken := make(map[string]model.TokenQuote, len(quotes))
+	for _, quote := range quotes {
+		byToken[quote.Token] = quote
+	}
+	if len(byToken) != 3 {
+		t.Fatalf("LatestQuotes() = %+v, want three tokens", quotes)
+	}
+	if quote := byToken["0xinvalid"]; !quote.Invalid || !quote.PriceUSD.IsZero() {
+		t.Fatalf("unknown invalidation = %+v", quote)
+	}
+	if quote := byToken["0xexpiring"]; !quote.Invalid || quote.ExpiresAfter != 51 || quote.BlockHeight != 20 || !quote.PriceUSD.IsZero() {
+		t.Fatalf("expired quote = %+v", quote)
+	}
+	if quote := byToken["0xrecovered"]; quote.Invalid || quote.ExpiresAfter != 0 {
+		t.Fatalf("valid zero-expiry replacement was misclassified: %+v", quote)
+	} else {
+		assertDecimalEqual(t, quote.PriceUSD, "4")
+	}
+
+	// Rewinding above 50 removes the invalidation and puts the head back at
+	// the last height where 0xexpiring is still valid; 0xrecovered falls back
+	// to block 25 (expires_after 40), which expired inside [25, 50).
+	rewind(t, store, 50)
+	quotes, err = store.LatestQuotes(ctx, 1, since, []string{"0xexpiring"})
+	if err != nil {
+		t.Fatalf("LatestQuotes(after reorg) error = %v", err)
+	}
+	byToken = make(map[string]model.TokenQuote, len(quotes))
+	for _, quote := range quotes {
+		byToken[quote.Token] = quote
+	}
+	if len(byToken) != 2 {
+		t.Fatalf("quotes after reorg = %+v, want 0xexpiring (valid) and 0xrecovered (expired)", quotes)
+	}
+	if quote, ok := byToken["0xexpiring"]; !ok || quote.Invalid || quote.ExpiresAfter != 51 {
+		t.Fatalf("0xexpiring after reorg = %+v, want restored valid quote", quote)
+	} else {
+		assertDecimalEqual(t, quote.PriceUSD, "2")
+	}
+	if quote, ok := byToken["0xrecovered"]; !ok || !quote.Invalid || quote.ExpiresAfter != 40 || quote.BlockHeight != 25 || !quote.PriceUSD.IsZero() {
+		t.Fatalf("0xrecovered after reorg = %+v, want expired invalid quote from block 25", quote)
 	}
 }

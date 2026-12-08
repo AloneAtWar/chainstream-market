@@ -82,6 +82,17 @@ market:
   # whose quote raised starts near zero; 0 lets every curve trade price its
   # token and join its candles. A migrated curve stops pricing.
   curve_min_liquidity_usd: 0
+  # Uniswap V3 tick seeding. off keeps upstream snapshots. shadow compares an
+  # in-process read with the end of the block and writes no new state. active
+  # replaces those snapshots from cutover_height and requires state.driver
+  # postgres plus the chain rpc_url. chains can override mode for one chain.
+  liquidity:
+    mode: off
+    cutover_height: 0
+    sync_call_budget: 256
+    replay_window: 64
+    background_workers: 2
+    sync_timeout: 2s
   max_hops: 3
   intervals: [1m, 5m, 15m, 1h, 4h, 24h]
   # Deepest reorg that can be undone: undo history is pruned through

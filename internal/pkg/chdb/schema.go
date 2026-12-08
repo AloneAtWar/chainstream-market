@@ -74,8 +74,7 @@ var MarketSchema = []string{
 		price_usd     Decimal256(36),
 		source        Enum8('unknown' = 0, 'anchor' = 1, 'graph' = 2),
 		hops          UInt8,
-		liquidity_usd Decimal256(36),
-		revision_height Int64
+		liquidity_usd Decimal256(36)
 	) ENGINE = MergeTree
 	PARTITION BY toYYYYMM(block_time)
 	ORDER BY (chain_id, token, block_height)`,
@@ -84,6 +83,14 @@ var MarketSchema = []string{
 	// later block that recomputed the price of a token whose decimals
 	// arrived late.
 	`ALTER TABLE token_prices ADD COLUMN IF NOT EXISTS revision_height Int64 DEFAULT block_height`,
+	// expires_after is the last height a price may be used at. Zero does not
+	// expire. Readers pick one row per (block_height, revision_height).
+	`ALTER TABLE token_prices ADD COLUMN IF NOT EXISTS expires_after Int64 DEFAULT 0`,
+	// price_version orders a row by (block_height, revision_height) as one
+	// integer. TTL rollup uses the column itself: a tuple expression in
+	// argMax is not present in the block and ClickHouse 25.8 rejects the
+	// MODIFY TTL with NOT_FOUND_COLUMN_IN_BLOCK.
+	`ALTER TABLE token_prices ADD COLUMN IF NOT EXISTS price_version UInt64 DEFAULT toUInt64(block_height) * 10000000000 + toUInt64(revision_height)`,
 
 	`CREATE TABLE IF NOT EXISTS candles (
 		chain_id         UInt64,

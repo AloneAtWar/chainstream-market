@@ -140,6 +140,12 @@ type PricePoint struct {
 	Height int64
 	USD    decimal.Decimal
 	Hops   uint8
+	// ExpiresAfter is the last height this point may price. Zero does not expire.
+	// ExpiresAfter 是该报价还能使用的最后高度。0 表示不过期。
+	ExpiresAfter int64
+	// Invalid is a published invalidation: the token had no USD price at Height.
+	// Invalid 表示这一行是失效记录，该高度没有 USD 报价。
+	Invalid bool
 }
 
 // Transfer is a stored ERC-20 transfer as the API returns it.

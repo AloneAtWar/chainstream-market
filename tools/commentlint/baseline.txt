@@ -377,7 +377,6 @@ internal/pkg/model/names.go	CandleSubject.String
 internal/pkg/model/names.go	ParseSide
 internal/pkg/model/names.go	ParsePriceSource
 internal/pkg/model/ranking.go	TokenActivity
-internal/pkg/model/ranking.go	TokenQuote
 internal/pkg/model/ranking.go	RankingRefresh
 internal/pkg/model/ranking.go	RankingSort
 internal/pkg/model/ranking.go	SortVolume24h
