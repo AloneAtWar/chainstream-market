@@ -130,12 +130,30 @@ POSTGRES_DSN=postgres://market:market@127.0.0.1:5432/market make test      # 打
 
 | 故障现象 / 错误日志 | 根本原因分析 | 排查与恢复步骤 |
 | --- | --- | --- |
-| **`ErrReorgTooDeep`（进程报错退出）** | 收到 `BlockRevert{rollback_to: R}`，但 $R < \text{pruned\_through}$，所需的 `*_undo` 记录已被裁剪删除。通常是下游配置的 `history_depth` 小于上游 `chainstream-evm` 的 `scanner.cache_size`，或节点切换到了一条分叉深度超过 256 块的异常节点。 | 1. 检查节点是否切到了错误分叉；<br>2. 确保所有组件的 `history_depth >= chainstream-evm.scanner.cache_size`；<br>3. 若确属超深真实重组，需清空受影响组件在该链的业务表与 checkpoint（或对 `market-engine` 切回更早快照重放）。 |
+| **`ErrReorgTooDeep`（进程报错退出）** | 收到 `BlockRevert{rollback_to: R}`，但 $R < \text{pruned\_through}$，所需的 `*_undo` 记录已被裁剪删除。通常是历史窗口配置过短或节点切到异常分叉。 | 检查节点分叉，确保 `history_depth >= chainstream-evm.scanner.cache_size`。如确属超深重组，`market-engine` 应恢复覆盖回滚目标的较早配对备份，从该备份的 Kafka offset 续读。 |
 | **`ErrHeightGap` 或 `ErrParentMismatch`** | 收到 `BlockEvent` 的高度不是 `checkpoint.Height + 1`，或 `parent_hash != checkpoint.Hash`，且前面没有收到对应的 `BlockRevert`。常见于手工清理了上游 Redis 游标但未清理 Kafka Topic，或两个不同起点的 `chainstream-evm` 写进了同一个 Topic。 | 1. 检查是否有多个 `chainstream-evm` 实例同时向同一 Topic 写入；<br>2. 若上游重置了扫描起点，需同步重建 Kafka Topic 并清理下游对应 `chain_id` 的表与 `*_checkpoints`。 |
 | **`holder-indexer` 报错停止且 `rpc_failures_total` 飙升** | 1. 使用了 `state_reads: exact` 但节点不是 Archive 节点，追赶旧块时报错 `missing trie node`；<br>2. 公共 RPC 节点触发并发/批量限流（429 Too Many Requests）。 | 1. 非 Archive 节点务必将 `chains[].state_reads` 设为 `latest`（默认）；<br>2. 调小 `chains[].rpc_batch_size`（如从 100 调至 20）或更换高配 RPC 节点；注意普通合约 `balanceOf` 自身执行 revert 会被自动降级估算，不会导致进程停止。 |
 | **`market-engine` 日志警告迟到回填等待 `ch-loader` 超时** | 新代币迟到 `decimals` 到达触发 ClickHouse `raw_trades` 回填时，等待 `backfill_wait`（默认 30s）后 `ch-loader` 的 `raw_checkpoints` 仍未追到目标高度。此时 engine 仅回放内存 `late` 挂起的交易。 | 1. 检查 `ch-loader` 是否存活、其 `engine_consumer_lag_records` 是否堆积；<br>2. 追块高峰期可适当调大 `market.backfill_wait`（如 `60s`）或 `market.late_trade_blocks`。 |
 | **`market-wallet` 的 `wallet_backfills_total` 持续快速增长** | `market-wallet` 在 live topic 上频繁发现高度缺口而回退查 ClickHouse `trades`。常见于 `market-engine` 正在追赶历史块（落后超过 `live.max_lag` 的块不发往 live topic）。 | 追块期间属于**完全正常的预期行为**（依靠 ClickHouse 批量补齐比逐块走 Kafka live 更快）；若已追平链头后仍在增长，检查 `market-engine` 与 `market-wallet` 的 `live_topic` 配置是否一致。 |
 | **前端 WebSocket 频繁断开（Close Code `1013`）** | 客户端消费 WebSocket 消息过慢，积压超过 `live.client_buffer`（默认 1024 条）。`market-api` 主动以 `1013 Try Again Later` 断开以防客户端漏掉 `revert` / `candle_reset`。 | 减少单连接同时订阅的高频频道数，或在服务端配置中适当调大 `live.client_buffer` 与 `live.candle_throttle`（如从 `250ms` 调至 `500ms`）。 |
+
+---
+
+### 5.3 流动性切流与联合回退
+
+1. 先整体部署 **Step 1 兼容基线**。engine 注册 `pending_reads`、`pending_price_invalidations`、`pool_meta` 读入逻辑，并升级 `PriceHistory` 和历史回填。API 升级 `/price` 的版本和失效判定，以及 `/liquidity` 的原子读取。Rankings 升级 `LatestQuotes` 和显式失效提交。ClickHouse 部署 `token_prices.expires_after` 与按 `(block_height, revision_height)` 整行保留的 `EngineTTL`。
+2. 用 `shadow` 保持上游快照并检查同块配对。生产 `active` 使用 `state.driver: postgres` 和该链的 `rpc_url`。按链和协议记录生效的 `active_ranges`，备份切流前的 PostgreSQL 与 ClickHouse。首次启用时可用 `cutover_height` 表示单个无上界区间。
+3. 上游停发前完成联合回退演练。将 engine 切到 `mode: off`，重新启用上游 `chain.tick_seeding.enabled` 和 `chain.pool_balances.enabled`。仍运行 Phase B 前的上游版本时，按受影响链清除上游 Redis `clamm-seeded`，使下一次池触发重新发布完整 tick 快照。确认 Kafka 有新快照、engine 没有内置 RPC 调用、池状态与深度恢复，并在下一个真实块提交后检查 PG `pending_price_invalidations` 已排空。该块若恢复有效报价，应只写有效报价。
+4. 恢复 `active` 时保留历次生效区间，例如 `[100, 110)` 和 `[120, +∞)`。`mode: off` 在任何高度都优先，包括检查点或回滚目标仍落在旧 active 区间时。跨入第二段时确认 engine 隔离间隔期的无哈希快照并安排补读。
+5. 确认对应的切流高度已最终确定（`finalized_height >= cutover_height`），且联合演练通过后，再关闭上游快照。按 `chainstream-evm#33` Phase B 清理旧读取和 `clamm-seeded`，保留 `chain.state_reads.mode`。对照切流前后的扫块发布延迟、Kafka 消息大小与 Redis 写入确认效果。
+
+首次写入新 PG 状态种类和 ClickHouse 失效行后，**Step 1 兼容基线是安全代码回退下限**。回到更早版本需要恢复一致的切流前 PG 和 ClickHouse 配对备份，再从它对应的 Kafka offset 续读。只删新 PG 状态行会保留旧读端无法识别的 ClickHouse 失效行。[配对备份恢复与重组演练](reorg-consistency.md#5-配对备份恢复与重组演练)
+
+### 5.4 Kafka 消息大小、回放与事务
+
+- 链 Topic 和 live Topic 采用单分区，Compose 的 `retention.ms=-1` 会保留切流前的大快照。上游 Phase B 移除 tick 和余额快照之后可以降低生产端 `max_message_bytes`。
+- 每个环境先明确受支持的最早回放 offset，或定义并执行有限保留期、截断策略，再下调消费端 `fetch_max_bytes`。所有仍受支持的回放起点与配对备份的 `offset + 1` 都应可读，读取上限覆盖这些 offset 之后仍可能遇到的最大记录。
+- 消费端使用 `isolation.level=read_committed`。上游配置 `data.output.kafka.transactional_id` 后，消费者只交付已提交事务里的记录，跳过中止事务。普通非事务生产者的记录继续按分区顺序读取。事务控制记录和中止记录可能留下 offset 间隔，应用继续从已提交检查点的 `offset + 1` 请求数据。
 
 ---
 

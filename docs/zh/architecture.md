@@ -152,13 +152,19 @@ type UnappliedReverter interface {
 | `holder-indexer` / `market-registry` / `market-launchpad` | 业务表变更 + `*_undo` 记录 + 过期 Undo 裁剪 + `*_checkpoints` 更新，全部在**同一个 PostgreSQL 事务**内完成。 |
 | `ch-loader` | ClickHouse 无跨表事务：Flush 时**先批量插入五张事实表，最后插入 `raw_checkpoints`**；崩溃重启后的第一个块或回滚会先 `DELETE` 检查点下一高度及以上的残留事实再插入，保证重放幂等。 |
 
+### 4.3 market-engine 内置流动性
+
+流动性读取和定价共用同一个 `Processor`、Kafka offset 和 PostgreSQL journal。Phase 1 从 V3 tick 播种起步，Phase 2 扩到 V4、Curve、Balancer V2/V3 及 TRON 一致性读取。`liquidity_range` 和 Swap 推进已播种的 tick 表，`balance_pools_touched` 或相关交易触发余额池读取。RPC 读点与规范块 `(height, hash)` 一致时才安装，状态和 `pending_reads` 随检查点提交。`pool_meta` 优先取同链 `PoolFact`，其次用 `registry_pools` 定位并在同一 `readHash` 链上校验，最后按事件协议用 `PoolInfoSpec` 在同一读点查询。
+
+运行模式优先于 `active_ranges`。`off` 接受上游快照，`shadow` 比较同块结果，`active` 在各协议的指定区间使用内置结果。生产 `active` 由 PostgreSQL 保存状态与 undo。定价图将 `ExpiresAfter` 传递给派生与回填报价，API 和 Rankings 读取最新版本后判定有效期。隔离造成的 `pending_price_invalidations` 在下一真实块内发布。上线时先部署 Step 1 兼容读端，恢复时用配对备份对齐 PG 与 ClickHouse。[池状态和报价语义](market-engine.md#内置流动性读取与切流) · [切流与联合回退](operations.md#53-流动性切流与联合回退)
+
 ---
 
 ## 5. 数据源（Kafka 与 Protojson 文件源）
 
 `source.driver` 决定从哪里读取链 Topic（代码位于 `internal/pkg/source`）：
 
-- **`kafka`**：直接读取指定 Topic 的 **0 号分区**，不使用 Kafka Consumer Group，offset 完全由各组件自己的 `*_checkpoints` 表管理。这样既避免了 Consumer Group Rebalance 停顿，也允许任意组件独立重置或回放。
+- **`kafka`**。直接读取 Topic 的 **0 号分区**，offset 由各组件自己的 `*_checkpoints` 管理。读取隔离级别为 `read_committed`，接收普通记录以及已提交的事务记录。`retention.ms=-1` 保留旧快照，消费端按环境的受支持回放范围设置 `fetch_max_bytes`。[Kafka 运维约定](operations.md#54-kafka-消息大小回放与事务)
 - **`file`**：跟读 `<source.file.dir>/<topic>.jsonl`，每行一条 protobuf JSON 格式的 `StreamRecord`（对应 `chainstream-evm` 以 `output.type: file`、`output.file.format: protojson` 写出的文件）。
   - 记录的 `offset` 定义为它在**非空行中的序号（0-based）**，因此检查点与恢复逻辑与 Kafka 完全一致。
   - **防半行与崩溃截断（Torn Write Protection）**：文件源只在看到换行符 `\n` 后才处理该行；未写完换行符的尾行在每次轮询时都会从该行起始字节重新读取。因为 `chainstream-evm` 在崩溃或写入失败恢复后会截断未完成的半行并写入新记录，文件源在看到换行符后还会**从行首再完整重读一次**（此时该行字节已不可变），防止一次跨越截断点的读取拼出损坏数据。若文件大小缩水到已读偏移量以下，则立即报错停止。

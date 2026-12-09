@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -78,13 +79,18 @@ func encodeRecords(t *testing.T, records ...*streamv1.StreamRecord) []source.Mes
 // the offset the engine opened the topic at.
 func runHandler(t *testing.T, options HandlerOptions, messages []source.Message) (int64, error) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	options.ChainID = handlerChainID
 	handler, err := NewHandler(options)
 	if err != nil {
 		t.Fatalf("NewHandler() error = %v", err)
 	}
+	return runHandlerWithSource(t, handler, messages)
+}
+
+func runHandlerWithSource(t *testing.T, handler chainsync.Handler, messages []source.Message) (int64, error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	start := int64(-1)
 	engine, err := chainsync.New(chainsync.Options{
 		ChainID: handlerChainID, Chain: "eth", Handler: handler,
@@ -460,5 +466,267 @@ func TestRestoreRewindsTokenPricesOnlyCrashBeforeReplay(t *testing.T) {
 	}
 	if got := counts[[2]int64{104, 104}]; got != 1 {
 		t.Fatalf("committed (104, 104) rows = %d, want 1", got)
+	}
+}
+
+type recoveryHandler struct {
+	chainsync.Handler
+	onRestore func(chainsync.Checkpoint)
+	onCommit  func(chainsync.Checkpoint)
+}
+
+func (handler recoveryHandler) Restore(ctx context.Context, chainID uint64) (chainsync.Checkpoint, bool, error) {
+	checkpoint, ok, err := handler.Handler.Restore(ctx, chainID)
+	if err == nil && ok && handler.onRestore != nil {
+		handler.onRestore(checkpoint)
+	}
+	return checkpoint, ok, err
+}
+
+func (handler recoveryHandler) Commit(ctx context.Context, checkpoint chainsync.Checkpoint) error {
+	if err := handler.Handler.Commit(ctx, checkpoint); err != nil {
+		return err
+	}
+	if handler.onCommit != nil {
+		handler.onCommit(checkpoint)
+	}
+	return nil
+}
+
+func TestPairedBackupRecoveryWithImmediateRevert(t *testing.T) {
+	ctx := context.Background()
+	const initialLiquidity int64 = 1_000_000_000_000_000_000
+	ranges := []HeightRange{
+		{Protocol: protocolUniswapV3, From: 100, To: 110}, {Protocol: protocolUniswapV3, From: 120},
+		{Protocol: protocolCurve, From: 100, To: 110}, {Protocol: protocolCurve, From: 120},
+	}
+	blockRecord := func(height int64, replacement bool) *streamv1.StreamRecord {
+		hash, parent := fmt.Sprintf("a%d", height), fmt.Sprintf("a%d", height-1)
+		delta := initialLiquidity / 10
+		liquidity := initialLiquidity + (height-100)*delta
+		tick := -269400 + 12*int(height-100)
+		if replacement {
+			hash = fmt.Sprintf("b%d", height)
+			if height == 105 {
+				parent = "b104"
+			}
+			liquidity += (height - 103) * delta
+			delta *= 2
+			tick -= 120
+		}
+		record := headerBlock(height, hash, parent)
+		block := record.GetBlock()
+		block.BlockTime = startTime + 12*(height-100)
+		block.FinalizedHeight = 99
+		if height == 100 {
+			block.Assets = []*streamv1.AssetFact{assetFact(usdx, recognized, 18)}
+		} else {
+			mint := clMint(clPool, -270000, -268800, fmt.Sprint(delta))
+			mint.TransactionHash = hash + "-mint"
+			block.Trades = append(block.Trades, mint)
+		}
+		swap := clSwap(clPool, clSqrtAt(tick), fmt.Sprint(liquidity), fmt.Sprint(tick))
+		swap.TransactionHash, swap.LogIndex = hash+"-swap", 1
+		block.Trades = append(block.Trades, swap)
+		block.BalancePoolsTouched = []*streamv1.TouchedPool{{PoolId: stablePool, Protocol: protocolCurve}}
+		return record
+	}
+	original := make([]*streamv1.StreamRecord, 0, 6)
+	for height := int64(100); height <= 105; height++ {
+		original = append(original, blockRecord(height, false))
+	}
+	replacements := []*streamv1.StreamRecord{blockRecord(104, true), blockRecord(105, true)}
+	alternate := append(append([]*streamv1.StreamRecord(nil), original[:4]...), replacements...)
+	newHandler := func(state *Memory, output *priceCrashOutput, records []*streamv1.StreamRecord) (*Processor, chainsync.Handler) {
+		t.Helper()
+		nextBalanceRead := 0
+		seeder := &stubBalanceSeeder{fn: func(pool PoolSeed) (SeedRead, error) {
+			switch pool.PoolID {
+			case clPool:
+				if records[0].GetBlock().GetBlockHeight() != 100 {
+					return SeedRead{}, errors.New("paired recovery unexpectedly requested a new tick snapshot")
+				}
+				net := fmt.Sprint(initialLiquidity)
+				return SeedRead{
+					PoolID: clPool, Protocol: protocolUniswapV3, Tokens: [2]string{meme, usdc}, Fee: 3000,
+					Height: 100, Hash: "a100", SqrtPriceX96: clSqrtAt(-269400),
+					Ticks: map[int32]string{-270000: net, -268800: "-" + net}, Calls: 4,
+				}, nil
+			case stablePool:
+				if nextBalanceRead >= len(records) {
+					return SeedRead{}, errors.New("unexpected balance read")
+				}
+				block := records[nextBalanceRead].GetBlock()
+				nextBalanceRead++
+				height, hash := block.GetBlockHeight(), block.GetBlockHash()
+				reserve := int64(1_000_000_000_000) + (height-100)*100_000_000_000
+				if strings.HasPrefix(hash, "b") {
+					reserve += 500_000_000_000
+				}
+				return SeedRead{
+					Kind: seedKindBalance, PoolID: stablePool, Protocol: protocolCurve, Height: height, Hash: hash, Calls: 3,
+					Balance: &model.BalancePool{
+						Protocol: protocolCurve, SnapshotHeight: height, SnapshotHash: hash,
+						Tokens: []string{usdc, usdx}, Balances: []string{fmt.Sprint(reserve), "1000000000000000000000000"},
+						Curve: model.CurveStable, Amp: "20000", AmpPrecision: "100", Rates: []string{"1000000000000000000000000000000", "1000000000000000000"},
+					},
+				}, nil
+			default:
+				return SeedRead{}, fmt.Errorf("unexpected seed pool %s", pool.PoolID)
+			}
+		}}
+		processor := newTestProcessor(t)
+		useLiquidity(t, processor, LiquidityConfig{Mode: LiquidityActive, Chain: "eth", Seeder: seeder, Ranges: ranges})
+		handler, err := NewHandler(HandlerOptions{ChainID: handlerChainID, Processor: processor, Output: output, State: state})
+		if err != nil {
+			t.Fatalf("NewHandler() error = %v", err)
+		}
+		return processor, handler
+	}
+	load := func(store *Memory) State {
+		t.Helper()
+		state, ok, err := store.LoadState(ctx, handlerChainID)
+		if err != nil || !ok {
+			t.Fatalf("LoadState() = %t, %v", ok, err)
+		}
+		return state
+	}
+	assertState := func(got, want State) {
+		t.Helper()
+		if got.PrunedThrough != want.PrunedThrough || !reflect.DeepEqual(got.Entries, want.Entries) || !reflect.DeepEqual(got.Undo, want.Undo) {
+			t.Fatalf("persisted state at %d differs from its reference (entries %d/%d, undo %d/%d, pruned through %d/%d)",
+				got.Checkpoint.Height, len(got.Entries), len(want.Entries), len(got.Undo), len(want.Undo), got.PrunedThrough, want.PrunedThrough)
+		}
+	}
+	assertOutput := func(got *priceCrashOutput, wantBlocks []model.BlockOutput, wantPrices []revisionPriceRow) {
+		t.Helper()
+		blocks := got.Blocks(handlerChainID)
+		if len(blocks) != len(wantBlocks) {
+			t.Fatalf("output contains %d blocks, want %d", len(blocks), len(wantBlocks))
+		}
+		for i, block := range blocks {
+			gotJSON, err := json.Marshal(block)
+			if err != nil {
+				t.Fatalf("marshal output at height %d: %v", block.Height, err)
+			}
+			wantJSON, err := json.Marshal(wantBlocks[i])
+			if err != nil {
+				t.Fatalf("marshal reference output at height %d: %v", wantBlocks[i].Height, err)
+			}
+			if string(gotJSON) != string(wantJSON) {
+				t.Fatalf("output for block %d/%s: %s, want %s", block.Height, block.Hash, gotJSON, wantJSON)
+			}
+		}
+		if !reflect.DeepEqual(got.prices, wantPrices) {
+			t.Fatalf("token_prices rows = %+v, want %+v", got.prices, wantPrices)
+		}
+	}
+
+	live := NewMemory()
+	liveOutput := &priceCrashOutput{Memory: live}
+	liveProcessor, liveHandler := newHandler(live, liveOutput, original)
+	var state103 State
+	var blocks103 []model.BlockOutput
+	var prices103 []revisionPriceRow
+	var quote103 tokenPrice
+	writing := recoveryHandler{Handler: liveHandler, onCommit: func(checkpoint chainsync.Checkpoint) {
+		if checkpoint.Height == 103 {
+			state103, blocks103 = load(live), live.Blocks(handlerChainID)
+			prices103 = append([]revisionPriceRow(nil), liveOutput.prices...)
+			var ok bool
+			quote103, ok = liveProcessor.priceOf(meme)
+			if !ok || quote103.Height != 103 {
+				t.Fatalf("original quote at 103 = %+v, %t", quote103, ok)
+			}
+		}
+	}}
+	if start, err := runHandlerWithSource(t, writing, encodeRecords(t, original...)); err != nil || start != 0 {
+		t.Fatalf("original run = offset %d, %v", start, err)
+	}
+	backup := load(live)
+	if backup.Checkpoint.Offset != 5 || backup.Checkpoint.Height != 105 || backup.PrunedThrough != 99 {
+		t.Fatalf("backup checkpoint = %+v, pruned through %d", backup.Checkpoint, backup.PrunedThrough)
+	}
+	for _, kind := range []string{kindPools, kindPrices, model.StateKindTicks, model.StateKindBalancePools} {
+		heights := make(map[int64]bool)
+		for _, entry := range backup.Undo {
+			if entry.Kind == kind {
+				heights[entry.Height] = true
+			}
+		}
+		for height := int64(100); height <= 105; height++ {
+			if !heights[height] {
+				t.Fatalf("backup has no %s undo at height %d", kind, height)
+			}
+		}
+	}
+	blocks105 := live.Blocks(handlerChainID)
+	prices105 := append([]revisionPriceRow(nil), liveOutput.prices...)
+
+	restored := NewMemory()
+	restoredOutput := &priceCrashOutput{Memory: restored}
+	if err := restored.Commit(ctx, backup.Checkpoint, StateDelta{
+		Entries: backup.Entries, Undo: backup.Undo, PrunedThrough: backup.PrunedThrough,
+	}); err != nil {
+		t.Fatalf("load paired state backup: %v", err)
+	}
+	for _, block := range blocks105 {
+		if err := restoredOutput.WriteBlock(ctx, block); err != nil {
+			t.Fatalf("load paired output backup: %v", err)
+		}
+	}
+	if err := restoredOutput.WriteBlock(ctx, model.BlockOutput{
+		ChainID: handlerChainID, Height: 106, Hash: "uncommitted",
+		Prices: []model.TokenPrice{{Token: meme, BlockHeight: 103}, {Token: usdx, BlockHeight: 106}},
+	}); err != nil {
+		t.Fatalf("inject uncommitted output: %v", err)
+	}
+	processor, handler := newHandler(restored, restoredOutput, replacements)
+	recovery := recoveryHandler{
+		Handler: handler,
+		onRestore: func(checkpoint chainsync.Checkpoint) {
+			if checkpoint != backup.Checkpoint {
+				t.Fatalf("Restore() checkpoint = %+v, want %+v", checkpoint, backup.Checkpoint)
+			}
+			assertState(load(restored), backup)
+			assertOutput(restoredOutput, blocks105, prices105)
+		},
+		onCommit: func(checkpoint chainsync.Checkpoint) {
+			if checkpoint.Offset != 6 {
+				return
+			}
+			if checkpoint.Height != 103 || checkpoint.Hash != "" {
+				t.Fatalf("first post-restore commit = %+v, want revert to 103", checkpoint)
+			}
+			assertState(load(restored), state103)
+			assertOutput(restoredOutput, blocks103, prices103)
+			if quote, ok := processor.priceOf(meme); !ok || quote.Height != 103 || quote.Pool != clPool || !quote.USD.Equal(quote103.USD) {
+				t.Fatalf("reverted quote = %+v, %t, want %+v", quote, ok, quote103)
+			}
+		},
+	}
+	replay := append(append([]*streamv1.StreamRecord(nil), original...), headerRevert(103))
+	replay = append(replay, replacements...)
+	if start, err := runHandlerWithSource(t, recovery, encodeRecords(t, replay...)); err != nil || start != 6 {
+		t.Fatalf("paired recovery run = offset %d, %v, want offset 6", start, err)
+	}
+
+	expected := NewMemory()
+	expectedOutput := &priceCrashOutput{Memory: expected}
+	_, expectedHandler := newHandler(expected, expectedOutput, alternate)
+	if start, err := runHandlerWithSource(t, expectedHandler, encodeRecords(t, alternate...)); err != nil || start != 0 {
+		t.Fatalf("replacement reference run = offset %d, %v", start, err)
+	}
+	final := load(restored)
+	if final.Checkpoint.Offset != 8 || final.Checkpoint.Height != 105 || final.Checkpoint.Hash != "b105" {
+		t.Fatalf("replacement checkpoint = %+v", final.Checkpoint)
+	}
+	assertState(final, load(expected))
+	assertOutput(restoredOutput, expected.Blocks(handlerChainID), expectedOutput.prices)
+	if pool, ok := processor.balances.get(stablePool); !ok || pool.SnapshotHash != "b105" || pool.Balances[0] != "2000000000000" {
+		t.Fatalf("replacement balance = %+v, %t", pool, ok)
+	}
+	if net, _ := processor.ticks.get(tickKey{clPool, -270000}); net != "1700000000000000000" {
+		t.Fatalf("replacement tick liquidity = %s, want 1700000000000000000", net)
 	}
 }

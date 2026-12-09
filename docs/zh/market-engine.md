@@ -101,9 +101,9 @@ $$\text{price} = \left(\frac{\text{sqrtPriceX96}}{2^{96}}\right)^2 \times 10^{d_
 
 活跃流动性推出来的“虚拟储备”会高估集中流动性池；Uniswap V4 是单例合约（`PoolManager`），所有池子的币都混在同一个合约里。因此无论是活跃流动性还是合约 `balanceOf` 都说不清一个 V3/V4 池子到底持有多少币。`market-engine` 为每个集中流动性池维护完整的 **tick 表**：
 
-1. **快照（`tick_seeding`）**：`chainstream-evm` 开启 `chain.tick_seeding.enabled` 后，会在池子首次交易的区块里附上它的完整 tick 表，之后每隔 `reseed_interval_blocks` 再附一次。engine 收到后直接替换该池子的表。快照已包含 `snapshot_height` 及以下的全部事件：`chainstream-evm` 的 `exact` 模式是父区块，`latest` 模式（默认）是读取时的链头，可能等于或高于携带它的区块。高度低于父区块的快照会漏掉已处理的事件，直接忽略。
+1. **快照**。在 `active` 区间内，engine 从 RPC 按需读取带区块哈希的完整 tick 表。旧来源仍生效时，engine 接受 `chainstream-evm` 通过 `chain.tick_seeding.enabled` 发来的快照。上游 `exact` 模式读取父区块，默认的 `latest` 模式读取当时链头。快照已包含 `snapshot_height` 及以下的事件。高度低于父区块的快照会漏掉已处理的事件，直接忽略。
 2. **增量（Mint / Burn）**：每次 mint / burn 带有 `liquidity_range`，在下界 tick 加上流动性变化量，在上界 tick 减去；高度不超过 `snapshot_height` 的已经在表里，跳过。
-3. **校验（Swap Active Liquidity）**：每次 swap 会移动价格并报告活跃流动性，它必须等于表中到当前 tick 为止 `liquidityNet` 的累加值。不相等，或整张表累加不为零，就把表标记为**过期（`stale`）**，直到下一次快照。高度不超过快照高度的 swap 跳过。
+3. **校验（Swap Active Liquidity）**。每次 swap 会移动价格并报告活跃流动性，它必须等于表中到当前 tick 为止 `liquidityNet` 的累加值。不相等，或整张表累加不为零，就把表标记为 `stale`。在 `active` 区间内会登记补读，静默池也可恢复。高度不超过快照高度的 swap 跳过。
 4. **重组（Reorg）**：回滚到 $R$ 后，读取高度高于 $R$ 的表（`latest` 模式下由保留区块带来、却读自被回滚区块）标记为 `stale`；读取高度高于 $R$ 的 Curve / Balancer 余额记录直接删除，等下一次快照。
 
 **储备计算**：在当前价格下，价格之上的区间只持有 `token0`，之下的只持有 `token1`，包含当前价的区间两者都有；每段都按池子付款方向向下取整。累加得到池子本金（不含未领取手续费），作为储备，因此 `liquidity_usd` 就是定价池中对手方代币的真实余额。V4 hook 可能返回 swap delta 的池子在表外结算，不给储备。
@@ -118,13 +118,13 @@ $$\text{price} = \left(\frac{\text{sqrtPriceX96}}{2^{96}}\right)^2 \times 10^{d_
 | 更高 | ±5% (`500 bps`) |
 | V4 动态费率 | ±2%（`dynamic_fee_depth_bps`） |
 
-tick 表保存在 engine 状态里（需要 `state.driver: postgres` 才能跨重启），通过 `GET /v1/chains/{chain}/pools/{pool}/liquidity` 对外提供。
+tick 表保存在 engine 状态里。生产环境使用 `state.driver: postgres`，由 `GET /v1/chains/{chain}/pools/{pool}/liquidity` 在 `REPEATABLE READ READ ONLY` 事务中读取池记录和 ticks，返回同一版本的可用状态。
 
 ---
 
 ## Curve 与 Balancer 池
 
-Curve 和 Balancer 池最多有八个币，管理费、Balancer V3 的聚合费与收益费、代币汇率都不会出现在事件里，所以无法靠交易累加余额。`chainstream-evm` 开启 `chain.pool_balances.enabled` 后，会在区块哈希上读取本块每个有事件的此类池子，附上 `pool_balances`：真实余额、曲线族、费率、权重、放大系数、汇率，以及 Curve crypto 池每隔几个块读取一次的 `get_dy` 报价阶梯。
+Curve 和 Balancer 池最多有八个币，管理费、Balancer V3 的聚合费与收益费、代币汇率都不会出现在事件里，所以无法靠交易累加余额。`active` 区间内，engine 从 `balance_pools_touched` 和池的交易事件识别待刷新池。仅有加减流动性的块也能触发读取。旧来源仍生效时，engine 消费上游 `chain.pool_balances.enabled` 发布的 `pool_balances`。两条路径都提供真实余额、曲线族、费率、权重、放大系数、汇率和 Curve crypto 的 `get_dy` 报价阶梯。
 
 engine 每收到一个快照就替换该池的记录（`model.BalancePool`），快照没带报价阶梯时沿用上一次的，并和其它状态一样记入日志（可回滚）。池内任意两个代币构成价格图的一条边，对手方余额就是这条边的储备：
 
@@ -138,6 +138,28 @@ engine 每收到一个快照就替换该池的记录（`model.BalancePool`），
 Curve 元池会按基础池的虚拟价格报告基础池 LP 代币，Balancer V3 池会按汇率报告每个 ERC4626 代币，这些代币直接按汇率定价。深度按边计算、只保存在内存中（`balanceEdges` 缓存，记录被替换时失效），并按上面的规则参与定价池选择。
 
 相关代码：`internal/app/engine/biz/balances.go`（快照应用、各曲线族的价格与深度、汇率定价）、`selection.go`（定价池比较规则），曲线数学来自 oh-my-blockchain 的 `dex/mechanism/{stableswap,weighted,ladder}`。
+
+### 内置流动性读取与切流
+
+Phase 1 以 EVM Uniswap V3 试点。当前 CLAMM 读取器覆盖 Uniswap、PancakeSwap 的 V3/V4，Phase 2 还加入 Curve、Balancer V2/V3 及 TRON 一致性读取。同一个池的多轮 EVM 调用以 EIP-1898 `blockHash` 锁定 `readHash`。TRON 在整次调用前后核对链头，并逐轮核对执行高度，同时适配 Base58 与 20 字节 Hex 池地址。
+
+`pool_meta` 先使用本链规范块的 `BlockEvent.pools`（`PoolFact`），其次用 `registry_pools` 定位池地址或协议，最后按 `balance_pools_touched` 或 `trades` 的协议调用 OMB `PoolInfoSpec`。`registry_pools` 可能领先 engine，定位提示中的币种顺序、元池及 Vault 等定价字段需要在读取余额的同一 `readHash` 验证。RPC 读出的元数据随确认后的快照进入 `engine_state`，与状态和 undo 一起提交。
+
+| `market.liquidity.mode` | 流动性来源 |
+| --- | --- |
+| `off` | 无内置 RPC，全部高度接受上游快照。已提交的 `pending_price_invalidations` 随下一块清空。 |
+| `shadow` | 以上游快照为准，在相同池、高度与哈希上比较内置读取结果。 |
+| `active` | 区间内用内置 RPC，隔离无哈希旧快照并登记补读。区间外继续接受上游快照。 |
+
+按链覆盖 `mode` 或区间。`active_ranges` 可按协议声明多个左闭右开区间，比如 `[100, 110)` 和 `[120, +∞)`，`to_height: 0` 表示无上界。`cutover_height` 是到链头无上界的单区间简写。运行模式优先于这些区间。生产 `active` 要求 `state.driver: postgres` 以及该链的 `rpc_url`。
+
+本块匹配的 `(readHeight, readHash)` 可以直接生效，超前结果暂存在内存，等同高规范块确认。密集池超过同步预算时转交有界的同进程后台任务。晚到结果先核对规范哈希、重放近块事件并校验最终状态，再按实际生效块提交。RPC 超时、限流和失效池只影响相关报价，`pending_reads` 保留补读意图，其他可用池、原始成交与定向成交继续处理。
+
+### 报价有效期与失效
+
+`ExpiresAfter` 是报价仍可使用的最后高度，`0` 表示持续有效直到被更新。余额快照与报价阶梯的有效期受 `max_snapshot_age` 和 `max_ladder_age` 控制。多跳定价、汇率派生与迟到精度回填继承相关报价最早的非零有效期。历史回填按原交易高度检查有效期，生成的历史报价也保留有效期。
+
+切流隔离或回滚可在 PG 提交 `pending_price_invalidations`。`/liquidity` 当即反映不可用状态，`/price` 和榜单在下一真实块写入前仍显示已提交的收盘价。下个块没有替代报价时写 `source = 'unknown'` 失效行，有替代报价时只写有效行。ClickHouse 读端按 `(block_height, revision_height)` 先选最新行，再判断失效和过期。`/price` 将失效报价视为缺失，榜单在刷新时写 `price_usd = NULL, liquidity_usd = 0`，保留用于重组复查的高度和时间。重组撤回失效行后，仍未过期的旧价可随下一次刷新恢复。切流、回退及备份步骤见运维手册。[流动性切流与联合回退](operations.md#53-流动性切流与联合回退)
 
 ---
 
