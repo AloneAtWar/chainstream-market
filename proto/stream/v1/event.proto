@@ -76,6 +76,17 @@ message BlockEvent {
   // curve (Bankr, Long.xyz, Clanker, pools.trade). Curve trades are ordinary
   // trades whose pool_state carries the curve.
   repeated LaunchpadEvent launchpad_events = 20;
+  // balance_pools_touched lists every Curve / SunCurve / Balancer multi-token
+  // pool with any event in this block, deduplicated and sorted by pool_id then
+  // protocol. It includes warm-cache pools absent from pools and is independent
+  // of pool_balances, so consumers can detect balance changes without snapshots.
+  repeated TouchedPool balance_pools_touched = 21;
+}
+
+// TouchedPool identifies a multi-token pool whose balances may have changed.
+message TouchedPool {
+  string pool_id = 1;
+  string protocol = 2;
 }
 
 // LaunchpadEventType is a bonding curve's lifecycle step.

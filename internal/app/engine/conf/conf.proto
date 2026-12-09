@@ -92,14 +92,14 @@ message Market {
   // whose quote raised starts near zero; 0 lets every curve trade price its
   // token and join its candles.
   double curve_min_liquidity_usd = 14;
-  // liquidity moves Uniswap V3 tick seeding into market-engine.
+  // liquidity moves CLAMM and balance-pool reads into market-engine.
   // off keeps upstream snapshots. shadow compares an in-process read and
   // writes no new state. active replaces upstream snapshots inside
   // active_ranges, or from cutover_height when no range is set.
   Liquidity liquidity = 15;
 }
 
-// Liquidity configures built-in CLAMM seeding. active requires
+// Liquidity configures built-in CLAMM and balance-pool seeding. active requires
 // state.driver postgres so a restart keeps pending reads.
 message Liquidity {
   // mode is off, shadow or active.
@@ -121,6 +121,15 @@ message Liquidity {
   repeated ChainLiquidity chains = 7;
   // sync_timeout bounds the synchronous seed calls of one block. 0 means 2s.
   google.protobuf.Duration sync_timeout = 8;
+  // max_snapshot_age is the maximum block age of a BalancePool snapshot
+  // before its quotes expire. 0 disables snapshot expiry.
+  int64 max_snapshot_age = 9;
+  // max_ladder_age is the maximum block age of a Curve crypto quote ladder
+  // before its quotes expire. 0 disables ladder expiry.
+  int64 max_ladder_age = 10;
+  // ladder_interval_blocks is the minimum blocks between Curve crypto
+  // quote-ladder reads. 0 means 10; negative disables ladder reads.
+  int64 ladder_interval_blocks = 11;
 }
 
 // ChainLiquidity is one chain's seeding mode. Empty fields inherit the outer

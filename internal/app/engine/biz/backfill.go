@@ -293,7 +293,9 @@ func (processor *Processor) pastPrices(chainID uint64, ready []readyTrade, serie
 				if !ok {
 					hops = processor.currentHops(catalog.Canonical(token))
 				}
-				quotes[catalog.Canonical(token)] = pastQuote{usd: usd, hops: hops}
+				quotes[catalog.Canonical(token)] = pastQuote{
+					usd: usd, hops: hops, expiresAfter: item.held.ExpiresAfter[token],
+				}
 			}
 			id := normalize(item.source.GetPoolId())
 			// A concentrated pool's past amounts are approximated by its

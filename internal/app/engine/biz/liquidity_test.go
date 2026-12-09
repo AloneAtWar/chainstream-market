@@ -258,7 +258,7 @@ func TestReorgDropsALateSeedResult(t *testing.T) {
 	close(seeder.release)
 	deadline := time.After(time.Second)
 	for len(processor.inFlight) > 0 {
-		processor.drainSeeds(101, "0xhash", nil, nil)
+		processor.drainSeeds(101, "0xhash", nil, nil, nil)
 		select {
 		case <-deadline:
 			t.Fatal("late result was not drained")
@@ -276,6 +276,7 @@ func TestShadowDoesNotPersistPendingReads(t *testing.T) {
 	useLiquidity(t, processor, LiquidityConfig{Mode: LiquidityShadow, Chain: "eth"})
 	price := clSqrtAt(-269400)
 	block := testBlock(100, 0)
+	block.Pools = []*streamv1.PoolFact{{PoolId: clPool, Protocol: protocolUniswapV3}}
 	block.TickSnapshots = []*streamv1.PoolTickSnapshot{clSnapshot(99, price, 3000, map[int32]string{-270000: "1", -268800: "-1"})}
 	if _, err := processor.Apply(context.Background(), block); err != nil {
 		t.Fatalf("Apply() error = %v", err)
@@ -288,8 +289,285 @@ func TestShadowDoesNotPersistPendingReads(t *testing.T) {
 		t.Fatalf("TakeDelta() error = %v", err)
 	}
 	for _, entry := range delta.Entries {
-		if entry.Kind == model.StateKindPendingReads || entry.Kind == model.StateKindPendingPriceInvalidations {
+		if entry.Kind == model.StateKindPendingReads || entry.Kind == model.StateKindPendingPriceInvalidations || entry.Kind == model.StateKindPoolMeta {
 			t.Fatalf("shadow wrote %s", entry.Kind)
+		}
+	}
+}
+
+func TestPoolFactsFollowActiveRangesAndPreserveVerifiedMeta(t *testing.T) {
+	for _, mode := range []string{"", LiquidityOff, LiquidityActive} {
+		t.Run(mode, func(t *testing.T) {
+			processor := newTestProcessor(t)
+			useLiquidity(t, processor, LiquidityConfig{Mode: mode, Ranges: []HeightRange{{Protocol: protocolCurve, From: 100}}})
+			b := testBlock(100, 0)
+			b.Pools = []*streamv1.PoolFact{
+				{PoolId: clPool, Protocol: protocolCurve, TokenAddresses: []string{meme, usdc}},
+				{PoolId: "0xother", Protocol: protocolBalancerV3},
+			}
+			before := testBlock(99, 0)
+			before.Pools = b.Pools
+			if _, err := processor.Apply(t.Context(), before); err != nil {
+				t.Fatal(err)
+			}
+			if len(processor.poolMeta.values) != 0 {
+				t.Fatal("pool metadata written before the active range")
+			}
+			if _, err := processor.Apply(t.Context(), b); err != nil {
+				t.Fatal(err)
+			}
+			delta, err := processor.TakeDelta()
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, entry := range delta.Entries {
+				if entry.Kind == model.StateKindPoolMeta {
+					count++
+				}
+			}
+			if mode != LiquidityActive {
+				if count != 0 {
+					t.Fatalf("persisted %d pool meta entries", count)
+				}
+				return
+			}
+			meta, ok := processor.poolMeta.get(clPool)
+			if count != 1 || !ok || meta.SnapshotHash != "" || meta.SnapshotHeight != 100 || len(meta.Tokens) != 2 {
+				t.Fatalf("active metadata = %+v, entries = %d", meta, count)
+			}
+			verified := balanceTestRead(clPool, protocolCurve, 100, b.BlockHash)
+			processor.installBalance(100, verified, nil)
+			later := testBlock(101, 12)
+			later.Pools = b.Pools
+			if _, err := processor.Apply(t.Context(), later); err != nil {
+				t.Fatal(err)
+			}
+			meta, _ = processor.poolMeta.get(clPool)
+			if meta.SnapshotHash != b.BlockHash || meta.SnapshotHeight != 100 || meta.Vault != "0xverified" {
+				t.Fatalf("later PoolFact overwrote verified metadata: %+v", meta)
+			}
+		})
+	}
+}
+
+func TestOffAndShadowExpirePricesInMemory(t *testing.T) {
+	for _, mode := range []string{LiquidityOff, LiquidityShadow} {
+		t.Run(mode, func(t *testing.T) {
+			p := newTestProcessor(t)
+			useLiquidity(t, p, LiquidityConfig{Mode: mode, MaxSnapshotAge: 10})
+			p.prices.set(90, meme, tokenPrice{USD: decimal.NewFromInt(2), ExpiresAfter: 100})
+			if _, ok := p.priceOf(meme); !ok {
+				t.Fatal("fixture has no price")
+			}
+			out, err := p.Apply(t.Context(), testBlock(101, 12))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := p.prices.get(meme); ok {
+				t.Fatal("expiration retained cached price")
+			}
+			for _, row := range out.Prices {
+				if row.Source == model.PriceSourceUnknown {
+					t.Fatalf("expiration published a loss: %+v", row)
+				}
+			}
+		})
+	}
+}
+
+func balanceTestRead(id, protocol string, height int64, hash string) SeedRead {
+	return SeedRead{
+		Kind: seedKindBalance, PoolID: id, Protocol: protocol, Height: height, Hash: hash,
+		Meta: &model.PoolMeta{Protocol: protocol, PoolAddress: id, Vault: "0xverified", SnapshotHeight: height, SnapshotHash: hash},
+		Balance: &model.BalancePool{
+			Protocol: protocol, PoolAddress: id, SnapshotHeight: height, SnapshotHash: hash,
+			Tokens: []string{meme, usdc}, Balances: []string{"1", "2"}, Curve: model.CurveCrypto,
+		},
+	}
+}
+
+func TestActiveBalanceSuppressionAndTradeEnqueue(t *testing.T) {
+	for _, protocol := range []string{protocolCurve, protocolBalancerV3} {
+		t.Run(protocol, func(t *testing.T) {
+			p := newTestProcessor(t)
+			seeder := &scriptSeeder{err: errDeterministicSeed}
+			useLiquidity(t, p, LiquidityConfig{Mode: LiquidityActive, Seeder: seeder, Ranges: []HeightRange{{Protocol: protocol, From: 100}}})
+			b := testBlock(100, 0, &streamv1.Trade{PoolId: clPool, Protocol: protocol})
+			b.PoolBalances = []*streamv1.PoolBalanceSnapshot{{
+				PoolId: clPool, Protocol: protocol, SnapshotHeight: 100,
+				Tokens: []string{meme, usdc}, Balances: []string{"1", "2"},
+			}}
+			if _, err := p.Apply(t.Context(), b); err != nil {
+				t.Fatal(err)
+			}
+			pending, ok := p.pending.get(clPool)
+			if !ok || pending.Protocol != protocol || pending.LastTouchedHeight != 100 || seeder.calls != 1 {
+				t.Fatalf("trade did not enqueue balance read: pending = %+v, calls = %d", pending, seeder.calls)
+			}
+			if _, ok := p.balances.get(clPool); ok {
+				t.Fatal("active range accepted an upstream balance")
+			}
+		})
+	}
+}
+
+func TestBalanceIsolationAndRevertDropDependentPrices(t *testing.T) {
+	for _, revert := range []bool{false, true} {
+		t.Run(fmt.Sprint(revert), func(t *testing.T) {
+			p := newTestProcessor(t)
+			useLiquidity(t, p, LiquidityConfig{Mode: LiquidityActive, Ranges: []HeightRange{{Protocol: protocolCurve, From: 100}}})
+			read := balanceTestRead(clPool, protocolCurve, 101, "")
+			p.balances.set(99, clPool, *read.Balance)
+			p.prices.set(99, meme, tokenPrice{USD: decimal.NewFromInt(2), Pool: clPool})
+			p.prices.set(99, "0xdependent", tokenPrice{USD: decimal.NewFromInt(2), Pool: "0xother", Via: meme})
+			if revert {
+				if err := p.Revert(t.Context(), 100); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				p.AfterRestore(100)
+			}
+			if _, ok := p.balances.get(clPool); ok {
+				t.Fatal("unusable balance survived")
+			}
+			for _, token := range []string{meme, "0xdependent"} {
+				if _, ok := p.prices.get(token); ok {
+					t.Fatalf("retained dependent price %s", token)
+				}
+				if _, ok := p.invalidations.get(token); !ok {
+					t.Fatalf("missing invalidation for %s", token)
+				}
+			}
+			if _, ok := p.pending.get(clPool); !ok {
+				t.Fatal("missing replacement read")
+			}
+		})
+	}
+}
+
+func TestLateBalanceChecksCanonicalHashAndKeepsLatestState(t *testing.T) {
+	p := newTestProcessor(t)
+	useLiquidity(t, p, LiquidityConfig{Mode: LiquidityActive, Ranges: []HeightRange{{Protocol: protocolCurve, From: 90}}})
+	old := balanceTestRead(clPool, protocolCurve, 99, "0x99")
+	old.Balance.Ladders = []model.QuoteLadder{{In: 0, Out: 1, Amounts: []string{"1"}, Quotes: []string{"2"}}}
+	p.installBalance(99, old, nil)
+	p.enqueueRead(102, clPool, protocolCurve, "touched")
+	p.rememberBlock(&streamv1.BlockEvent{BlockHeight: 100, BlockHash: "0x100"})
+	p.rememberBlock(&streamv1.BlockEvent{BlockHeight: 101, BlockHash: "0x101"})
+	late := balanceTestRead(clPool, protocolCurve, 101, "0xorphan")
+	p.acceptRead(102, "0x102", late, nil, nil, nil)
+	if got, _ := p.balances.get(clPool); got.SnapshotHeight != 99 {
+		t.Fatalf("installed orphan balance: %+v", got)
+	}
+	late.Hash = "0x101"
+	late.Meta.SnapshotHash = late.Hash
+	p.acceptRead(102, "0x102", late, nil, nil, nil)
+	got, _ := p.balances.get(clPool)
+	if got.SnapshotHeight != 101 || got.SnapshotHash != late.Hash || got.LadderHeight != 99 || len(got.Ladders) != 1 {
+		t.Fatalf("late canonical read installed %+v", got)
+	}
+	pending, ok := p.pending.get(clPool)
+	if !ok || pending.LastTouchedHeight != 102 || pending.Attempts != 0 || pending.NextRetryHeight != 102 {
+		t.Fatalf("late read consumed the newer touch: %+v, exists %t", pending, ok)
+	}
+	p.acceptRead(102, "0x102", balanceTestRead(clPool, protocolCurve, 100, "0x100"), nil, nil, nil)
+	got, _ = p.balances.get(clPool)
+	meta, _ := p.poolMeta.get(clPool)
+	if got.SnapshotHeight != 101 || meta.SnapshotHash != "0x101" || !p.hasPending(clPool) {
+		t.Fatalf("older read overwrote newer snapshot, metadata or pending work: %+v %+v", got, meta)
+	}
+}
+
+func TestFutureBalanceInstallsOnlyOnItsCanonicalHash(t *testing.T) {
+	for _, hash := range []string{"0x101", "0xorphan"} {
+		t.Run(hash, func(t *testing.T) {
+			p := newTestProcessor(t)
+			useLiquidity(t, p, LiquidityConfig{Mode: LiquidityActive, Ranges: []HeightRange{{Protocol: protocolCurve, From: 100}}})
+			p.acceptRead(100, "0x100", balanceTestRead(clPool, protocolCurve, 101, hash), nil, nil, nil)
+			if !p.parked(clPool) || len(p.balances.values) != 0 || len(p.poolMeta.values) != 0 {
+				t.Fatal("future balance installed early or was not parked")
+			}
+			b := testBlock(101, 12)
+			b.BlockHash = "0x101"
+			if _, err := p.Apply(t.Context(), b); err != nil {
+				t.Fatal(err)
+			}
+			want := hash == b.BlockHash
+			balance, hasBalance := p.balances.get(clPool)
+			meta, hasMeta := p.poolMeta.get(clPool)
+			if p.parked(clPool) || hasBalance != want || hasMeta != want ||
+				want && (balance.SnapshotHash != hash || meta.SnapshotHash != hash) {
+				t.Fatalf("future state after canonical %s: %+v %+v", b.BlockHash, balance, meta)
+			}
+		})
+	}
+}
+
+func TestShadowBalancePairsUnchangedSnapshotsAndPrunes(t *testing.T) {
+	for _, test := range []struct {
+		label  string
+		touch  bool
+		differ bool
+	}{
+		{label: "match"},
+		{label: "differ", differ: true},
+		{label: "unpaired", touch: true},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			p := newTestProcessor(t)
+			chain := "shadow-balance-" + test.label
+			useLiquidity(t, p, LiquidityConfig{Mode: LiquidityShadow, Chain: chain, ReplayWindow: 2})
+			read := balanceTestRead(clPool, protocolCurve, 100, "0x100")
+			p.balances.set(99, clPool, *balanceTestRead(clPool, protocolCurve, 99, "").Balance)
+			p.enqueueRead(99, clPool, protocolCurve, "shadow")
+			if test.differ {
+				read.Balance.Balances[0] = "3"
+			}
+			p.acceptRead(100, "0x100", read, nil, nil, nil)
+			b := testBlock(100, 0)
+			b.BlockHash = "0x100"
+			if test.touch {
+				b.BalancePoolsTouched = []*streamv1.TouchedPool{{PoolId: clPool, Protocol: protocolCurve}}
+			}
+			counter := metrics.LiquidityShadow.WithLabelValues(chain, test.label)
+			before := testutil.ToFloat64(counter)
+			if _, err := p.Apply(t.Context(), b); err != nil {
+				t.Fatal(err)
+			}
+			if testutil.ToFloat64(counter) != before+1 || p.hasPending(clPool) || len(p.poolMeta.values) != 0 {
+				t.Fatalf("shadow balance comparison did not record %s or changed active state", test.label)
+			}
+			if _, err := p.Apply(t.Context(), testBlock(103, 12)); err != nil {
+				t.Fatal(err)
+			}
+			if len(p.shadowBalances) != 0 {
+				t.Fatal("expired shadow balance survived the replay window")
+			}
+		})
+	}
+}
+
+func TestLateShadowBalanceComparesAtReadHeightOnce(t *testing.T) {
+	p := newTestProcessor(t)
+	const chain = "shadow-late-balance"
+	useLiquidity(t, p, LiquidityConfig{Mode: LiquidityShadow, Chain: chain})
+	p.balances.set(99, clPool, *balanceTestRead(clPool, protocolCurve, 99, "").Balance)
+	b100 := testBlock(100, 0)
+	b100.BlockHash = "0x100"
+	if _, err := p.Apply(t.Context(), b100); err != nil {
+		t.Fatal(err)
+	}
+	p.acceptRead(101, "0x101", balanceTestRead(clPool, protocolCurve, 100, "0x100"), nil, nil, nil)
+	counter := metrics.LiquidityShadow.WithLabelValues(chain, "match")
+	before := testutil.ToFloat64(counter)
+	for _, height := range []int64{101, 102} {
+		b := testBlock(height, height-100, &streamv1.Trade{PoolId: clPool, Protocol: protocolCurve})
+		if _, err := p.Apply(t.Context(), b); err != nil {
+			t.Fatal(err)
+		}
+		if got := testutil.ToFloat64(counter); got != before+1 {
+			t.Fatalf("after block %d, match count = %f, want %f", height, got, before+1)
 		}
 	}
 }
@@ -483,7 +761,7 @@ func TestOldSeedDoesNotClearTheNewFlight(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("read did not finish")
 	}
-	processor.drainSeeds(101, "0xhash", nil, nil)
+	processor.drainSeeds(101, "0xhash", nil, nil, nil)
 	if _, ok := processor.inFlight[clPool]; !ok {
 		t.Fatal("the old result cleared the in-flight mark of the new read")
 	}
@@ -517,7 +795,7 @@ func TestFutureReadIsDroppedAfterTheRange(t *testing.T) {
 		SqrtPriceX96: clSqrtAt(-269400),
 		Ticks:        map[int32]string{-270000: "1", -268800: "-1"},
 	}}
-	processor.installFuture(105, "0xhash", map[string]struct{}{})
+	processor.installFuture(105, "0xhash", map[string]struct{}{}, nil)
 	if _, ok := processor.clamm.get(clPool); ok {
 		t.Fatal("a parked read was installed after active_ranges ended")
 	}
@@ -880,7 +1158,7 @@ func TestReplayRejectionKeepsReadAndAppliesBackoff(t *testing.T) {
 		PoolID: clPool, Protocol: protocolUniswapV3, Height: 103, Hash: "0xa103", SqrtPriceX96: price,
 		Ticks: map[int32]string{-270000: "1000000000000000000", -268800: "-1000000000000000000"},
 	}
-	processor.acceptRead(105, "0xa105", read, nil, nil)
+	processor.acceptRead(105, "0xa105", read, nil, nil, nil)
 	pending, ok := processor.pending.get(clPool)
 	if !ok || pending.Attempts != 1 || pending.NextRetryHeight <= 105 {
 		t.Fatalf("pending after rejected replay = %+v, %t", pending, ok)
@@ -903,7 +1181,7 @@ func TestPureLiquidityReplayRejectionKeepsRead(t *testing.T) {
 		PoolID: clPool, Protocol: protocolUniswapV3, Height: 103, Hash: "0xa103", SqrtPriceX96: price,
 		Ticks: map[int32]string{-270000: liquidity, -268800: "-" + liquidity},
 	}
-	processor.acceptRead(105, "0xa105", read, nil, nil)
+	processor.acceptRead(105, "0xa105", read, nil, nil, nil)
 	pending, ok := processor.pending.get(clPool)
 	if !ok || pending.Attempts != 1 || pending.NextRetryHeight <= 105 {
 		t.Fatalf("pending after invalid mint replay = %+v, %t", pending, ok)
@@ -1019,7 +1297,7 @@ func TestShadowIgnoresNonV3SnapshotsAndComparesFee(t *testing.T) {
 	before := testutil.ToFloat64(unpaired)
 	block := testBlock(100, 0)
 	block.TickSnapshots = []*streamv1.PoolTickSnapshot{{
-		PoolId: "0xuniswap-v4", Protocol: "uniswap_v4", SnapshotHeight: 99, SqrtPriceX96: clSqrtAt(-269400),
+		PoolId: "0xunsupported-clamm", Protocol: "unknown_clamm", SnapshotHeight: 99, SqrtPriceX96: clSqrtAt(-269400),
 	}}
 	processor.finishShadow(block)
 	if got := testutil.ToFloat64(unpaired); got != before {
@@ -1138,7 +1416,7 @@ func TestCancellationStopsInFlightWorkerWithoutNewReadsOrAttempts(t *testing.T) 
 	}
 	deadline := time.Now().Add(time.Second)
 	for len(processor.inFlight) != 0 && time.Now().Before(deadline) {
-		processor.drainSeeds(100, "0xhash", nil, nil)
+		processor.drainSeeds(100, "0xhash", nil, nil, nil)
 		time.Sleep(time.Millisecond)
 	}
 	if len(processor.inFlight) != 0 || len(processor.flightCancels) != 0 {
@@ -1168,10 +1446,10 @@ func TestDrainSeedsClearsCompletedFlightCancels(t *testing.T) {
 	}
 	deadline := time.Now().Add(time.Second)
 	for len(processor.inFlight) != 0 && time.Now().Before(deadline) {
-		processor.drainSeeds(101, "0xhash", nil, nil)
+		processor.drainSeeds(101, "0xhash", nil, nil, nil)
 		time.Sleep(time.Millisecond)
 	}
-	processor.drainSeeds(101, "0xhash", nil, nil)
+	processor.drainSeeds(101, "0xhash", nil, nil, nil)
 	if len(processor.inFlight) != 0 || len(processor.flightCancels) != 0 {
 		t.Fatalf("completed flights leaked: inFlight = %v, flightCancels = %v", processor.inFlight, processor.flightCancels)
 	}
@@ -1240,7 +1518,7 @@ func TestCircuitOpensSkipsCooldownAndResetsAfterProbe(t *testing.T) {
 	for _, id := range []string{"0xpool-a", "0xpool-b", "0xpool-c"} {
 		processor.enqueueRead(100, id, protocolUniswapV3, "touched")
 	}
-	seeder.setResult(100, "0xhash", errors.New("rpc 1"), errors.New("rpc 2"), errors.New("rpc 3"))
+	seeder.setResult(100, "0xhash", errSeedRPC, errSeedRPC, errSeedRPC)
 	if _, err := processor.Apply(context.Background(), testBlock(100, 0)); err != nil {
 		t.Fatalf("Apply(100) error = %v", err)
 	}
@@ -1286,7 +1564,7 @@ func TestCircuitHalfOpenFailureAllowsOnlyOneProbe(t *testing.T) {
 	processor.enqueueRead(100, "0xpool-a", protocolUniswapV3, "touched")
 	processor.enqueueRead(100, "0xpool-b", protocolUniswapV3, "touched")
 	processor.circuitFailures, processor.circuitOpenUntil = 3, 100
-	seeder.setResult(100, "0xhash", errors.New("probe failed"))
+	seeder.setResult(100, "0xhash", errSeedRPC)
 	if _, err := processor.Apply(context.Background(), testBlock(100, 0)); err != nil {
 		t.Fatalf("Apply() error = %v", err)
 	}
@@ -1622,4 +1900,456 @@ func TestOffModeDrainsCommittedInvalidationsOnceWithoutNewState(t *testing.T) {
 		t.Fatalf("committed invalidation was emitted again on block 106")
 	}
 	assertNoInvalidationState(t, reader)
+}
+
+func TestBalancePoolExpiryAndBackfillRejection(t *testing.T) {
+	ctx := context.Background()
+	const (
+		curvePool = "0xcurve-derived-expiry"
+		v2Pool    = "0xv2-ba"
+		tokenA    = "0xaaaa000000000000000000000000000000000001"
+		tokenB    = "0xbbbb000000000000000000000000000000000002"
+	)
+	processor := newTestProcessor(t)
+	processor.options.LateTradeBlocks = 100
+	processor.options.LateTradesPerToken = 10
+	useLiquidity(t, processor, LiquidityConfig{
+		Mode: LiquidityActive, Ranges: []HeightRange{{Protocol: protocolCurve, From: 100}}, MaxSnapshotAge: 10, Chain: "eth",
+	})
+
+	// Block 90: Curve derived snapshot gives tokenA ExpiresAfter = 90 + 10 = 100.
+	block90 := testBlock(90, 0)
+	block90.Assets = []*streamv1.AssetFact{
+		{Address: tokenA, Recognition: recognized, MetadataJson: []byte(`{"Decimals":18}`)},
+	}
+	block90.PoolBalances = []*streamv1.PoolBalanceSnapshot{{
+		PoolId: curvePool, Protocol: protocolCurve, SnapshotHeight: 90,
+		Tokens:   []string{tokenA, usdc},
+		Balances: []string{"10000000000000000000000", "10000000000"},
+		Curve:    model.CurveStable, Amp: "100", AmpPrecision: "1", Rates: []string{"1000000000000000000", "1000000000000000000"},
+		Derived: []*streamv1.DerivedToken{{
+			Token: tokenA, Underlyings: []string{usdc}, Rate: "2000000000000000000",
+		}},
+	}}
+	out90, err := processor.Apply(ctx, block90)
+	if err != nil {
+		t.Fatalf("Apply(90) error = %v", err)
+	}
+	var got90 *model.TokenPrice
+	for i := range out90.Prices {
+		if out90.Prices[i].Token == tokenA {
+			got90 = &out90.Prices[i]
+		}
+	}
+	if got90 == nil || got90.ExpiresAfter != 100 {
+		t.Fatalf("block 90 tokenA price = %+v, want ExpiresAfter=100", got90)
+	}
+	// Give the snapshot a canonical read hash so crossing into the active
+	// range leaves this record available for the expiry path.
+	record, _ := processor.balances.get(curvePool)
+	record.SnapshotHash = block90.BlockHash
+	processor.balances.set(90, curvePool, record)
+
+	// Block 101: tokenA expires (101 > 100); V2(B/A) trade waits for tokenB decimals.
+	block101 := testBlock(101, 12, &streamv1.Trade{
+		TransactionHash: "0xtx101", LogIndex: 1, Protocol: "uniswap_v2", PoolId: v2Pool,
+		Action: streamv1.TradeAction_TRADE_ACTION_SWAP,
+		Amounts: []*streamv1.Amount{
+			{Asset: tokenB, Raw: "-1000000", DecimalsKnown: false},
+			{Asset: tokenA, Raw: "2000000000000000000", Decimals: 18, DecimalsKnown: true},
+		},
+		PoolState: &streamv1.PoolState{ReservesAfter: []string{"1000000000000", "2000000000000000000000"}},
+	})
+	out101, err := processor.Apply(ctx, block101)
+	if err != nil {
+		t.Fatalf("Apply(101) error = %v", err)
+	}
+	if countUnknownForToken(out101, tokenA) != 1 {
+		t.Fatalf("block 101 did not emit PriceSourceUnknown for expired tokenA: %+v", out101.Prices)
+	}
+	if _, ok := processor.priceOf(tokenA); ok {
+		t.Fatal("expired tokenA still returned by priceOf at block 101")
+	}
+	if _, ok := processor.balances.get(curvePool); !ok {
+		t.Fatal("expiry removed the balance snapshot")
+	}
+
+	// Block 105: tokenB learns decimals -> backfill/replay of block 101 must NOT price tokenB from expired tokenA.
+	block105 := testBlock(105, 60)
+	block105.Assets = []*streamv1.AssetFact{
+		{Address: tokenB, Recognition: recognized, MetadataJson: []byte(`{"Decimals":6}`)},
+	}
+	out105, err := processor.Apply(ctx, block105)
+	if err != nil {
+		t.Fatalf("Apply(105) error = %v", err)
+	}
+	for _, p := range out105.Prices {
+		if p.Token == tokenB && p.Source == model.PriceSourceGraph {
+			t.Fatalf("tokenB was priced from expired tokenA during backfill: %+v", p)
+		}
+	}
+}
+
+func TestBackfillDerivedPriceInheritsExpiresAfter(t *testing.T) {
+	ctx := context.Background()
+	const (
+		curvePool = "0xcurve-exp-99"
+		v2Pool    = "0xv2-xa"
+		tokenA    = "0xaaaa000000000000000000000000000000000003"
+		tokenX    = "0xxxx0000000000000000000000000000000000004"
+	)
+	processor := newTestProcessor(t)
+	processor.options.LateTradeBlocks = 100
+	processor.options.LateTradesPerToken = 10
+	useLiquidity(t, processor, LiquidityConfig{
+		Mode: LiquidityOff, MaxSnapshotAge: 10, Chain: "eth",
+	})
+
+	// Block 90: tokenA gets ExpiresAfter = 100.
+	b90 := testBlock(90, 0)
+	b90.Assets = []*streamv1.AssetFact{
+		{Address: tokenA, Recognition: recognized, MetadataJson: []byte(`{"Decimals":18}`)},
+	}
+	b90.PoolBalances = []*streamv1.PoolBalanceSnapshot{{
+		PoolId: curvePool, Protocol: protocolCurve, SnapshotHeight: 90,
+		Tokens: []string{tokenA, usdc}, Balances: []string{"10000000000000000000000", "10000000000"},
+		Curve: model.CurveStable, Amp: "100", AmpPrecision: "1", Rates: []string{"1000000000000000000", "1000000000000000000"},
+		Derived: []*streamv1.DerivedToken{{Token: tokenA, Underlyings: []string{usdc}, Rate: "1000000000000000000"}},
+	}}
+	if _, err := processor.Apply(ctx, b90); err != nil {
+		t.Fatalf("Apply(90) error = %v", err)
+	}
+
+	// Block 99 (before expiry 100): X/A trade is held waiting on X decimals.
+	b99 := testBlock(99, 10, &streamv1.Trade{
+		TransactionHash: "0xtx99", LogIndex: 1, Protocol: "uniswap_v2", PoolId: v2Pool,
+		Action: streamv1.TradeAction_TRADE_ACTION_SWAP,
+		Amounts: []*streamv1.Amount{
+			{Asset: tokenX, Raw: "-1000000000000000000", DecimalsKnown: false},
+			{Asset: tokenA, Raw: "2000000000000000000", Decimals: 18, DecimalsKnown: true},
+		},
+		PoolState: &streamv1.PoolState{ReservesAfter: []string{"1000000000000000000000", "20000000000000000000000"}},
+	})
+	if _, err := processor.Apply(ctx, b99); err != nil {
+		t.Fatalf("Apply(99) error = %v", err)
+	}
+
+	// Block 105: X gets decimals -> block 99 X valuation is computed, AND inherits ExpiresAfter=100!
+	b105 := testBlock(105, 60)
+	b105.Assets = []*streamv1.AssetFact{
+		{Address: tokenX, Recognition: recognized, MetadataJson: []byte(`{"Decimals":18}`)},
+	}
+	out105, err := processor.Apply(ctx, b105)
+	if err != nil {
+		t.Fatalf("Apply(105) error = %v", err)
+	}
+	var got99 *model.TokenPrice
+	for i := range out105.Prices {
+		if out105.Prices[i].Token == tokenX && out105.Prices[i].BlockHeight == 99 {
+			got99 = &out105.Prices[i]
+		}
+	}
+	if got99 == nil || !got99.PriceUSD.IsPositive() {
+		t.Fatalf("block 99 backfilled X price missing or non-positive: %+v", out105.Prices)
+	}
+	if got99.ExpiresAfter != 100 {
+		t.Fatalf("block 99 X price ExpiresAfter = %d, want 100", got99.ExpiresAfter)
+	}
+	if model.PriceCurrent(got99.Source, got99.ExpiresAfter, 105) {
+		t.Fatal("expired historical X price was considered current at height 105")
+	}
+}
+
+func TestCurveCryptoLadderExpiryPropagation(t *testing.T) {
+	ctx := context.Background()
+	const (
+		cryptoPool = "0xcurve-crypto"
+		tokenC     = "0xcccc000000000000000000000000000000000005"
+	)
+	processor := newTestProcessor(t)
+	useLiquidity(t, processor, LiquidityConfig{
+		Mode: LiquidityActive, Ranges: []HeightRange{{Protocol: protocolCurveTwoCryptoNG, From: 100}}, MaxSnapshotAge: 50, MaxLadderAge: 10, Chain: "eth",
+	})
+
+	// Block 90: snapshot + ladder at 90 (ladder expires at 100).
+	b90 := testBlock(90, 0)
+	b90.Assets = []*streamv1.AssetFact{
+		{Address: tokenC, Recognition: recognized, MetadataJson: []byte(`{"Decimals":18}`)},
+		{Address: usdc, Recognition: recognized, MetadataJson: []byte(`{"Decimals":6}`)},
+	}
+	b90.PoolBalances = []*streamv1.PoolBalanceSnapshot{{
+		PoolId: cryptoPool, Protocol: protocolCurveTwoCryptoNG, SnapshotHeight: 90,
+		Tokens: []string{tokenC, usdc}, Balances: []string{"1000000000000000000000", "5000000000"},
+		Curve: model.CurveCrypto, Fee: "400000000000000",
+		Ladders: []*streamv1.QuoteLadder{{
+			TokenIn: 0, TokenOut: 1,
+			Amounts: []string{"1000000000000000000", "10000000000000000000"},
+			Quotes:  []string{"2000000", "19900000"},
+		}},
+	}}
+	out90, err := processor.Apply(ctx, b90)
+	if err != nil {
+		t.Fatalf("Apply(90) error = %v", err)
+	}
+	var got90 *model.TokenPrice
+	for i := range out90.Prices {
+		if out90.Prices[i].Token == tokenC {
+			got90 = &out90.Prices[i]
+		}
+	}
+	if got90 == nil || got90.ExpiresAfter != 100 {
+		t.Fatalf("block 90 crypto price = %+v, want ExpiresAfter=100", got90)
+	}
+
+	// Block 98: balance snapshot refreshes WITHOUT ladders -> LadderHeight stays 90, still expires at min(148, 100) = 100.
+	b98 := testBlock(98, 20)
+	b98.PoolBalances = []*streamv1.PoolBalanceSnapshot{{
+		PoolId: cryptoPool, Protocol: protocolCurveTwoCryptoNG, SnapshotHeight: 98,
+		Tokens: []string{tokenC, usdc}, Balances: []string{"1000000000000000000000", "5000000000"},
+		Curve: model.CurveCrypto, Fee: "400000000000000",
+	}}
+	if _, applyErr := processor.Apply(ctx, b98); applyErr != nil {
+		t.Fatalf("Apply(98) error = %v", applyErr)
+	}
+	record, _ := processor.balances.get(cryptoPool)
+	record.SnapshotHash = b98.BlockHash
+	processor.balances.set(98, cryptoPool, record)
+
+	// Block 101: ladder expired (101 > 100) -> tokenC price revoked and emitted as unknown.
+	out101, err := processor.Apply(ctx, testBlock(101, 30))
+	if err != nil {
+		t.Fatalf("Apply(101) error = %v", err)
+	}
+	if countUnknownForToken(out101, tokenC) != 1 {
+		t.Fatalf("block 101 did not emit PriceSourceUnknown for ladder-expired tokenC: %+v", out101.Prices)
+	}
+	if snapshot, ok := processor.balances.get(cryptoPool); !ok || snapshot.SnapshotHeight != 98 || snapshot.LadderHeight != 90 {
+		t.Fatalf("ladder expiry removed the refreshed balance snapshot: %+v", snapshot)
+	}
+}
+
+type stubBalanceSeeder struct {
+	reads []PoolSeed
+	fn    func(pool PoolSeed) (SeedRead, error)
+}
+
+func (s *stubBalanceSeeder) Read(_ context.Context, pool PoolSeed, _ int) (SeedRead, error) {
+	s.reads = append(s.reads, pool)
+	return s.fn(pool)
+}
+
+type stubHintStore struct {
+	hints map[string]PoolHint
+}
+
+func (s *stubHintStore) LookupPoolHint(_ context.Context, _ uint64, poolID string) (PoolHint, bool, error) {
+	h, ok := s.hints[poolID]
+	return h, ok, nil
+}
+
+func TestBalancePoolsTouchedSeedsCurveWithoutTradesOrPools(t *testing.T) {
+	ctx := context.Background()
+	const (
+		curvePool = "0xcurve-touched-only"
+		tokenD    = "0xdddd000000000000000000000000000000000006"
+	)
+	seeder := &stubBalanceSeeder{
+		fn: func(pool PoolSeed) (SeedRead, error) {
+			return SeedRead{
+				Kind: seedKindBalance, PoolID: pool.PoolID, Protocol: protocolCurve,
+				Height: 100, Hash: "0xhash",
+				Meta: &model.PoolMeta{
+					Protocol: protocolCurve, PoolAddress: pool.PoolID,
+					Tokens: []string{tokenD, usdc}, SnapshotHeight: 100, SnapshotHash: "0xhash",
+				},
+				Balance: &model.BalancePool{
+					Protocol: protocolCurve, PoolAddress: pool.PoolID,
+					SnapshotHeight: 100, SnapshotHash: "0xhash",
+					Tokens: []string{tokenD, usdc}, Balances: []string{"10000000000000000000000", "10000000000"},
+					Curve: model.CurveStable, Amp: "100", AmpPrecision: "1",
+					Rates: []string{"1000000000000000000", "1000000000000000000000000000000"},
+				},
+			}, nil
+		},
+	}
+	processor := newTestProcessor(t)
+	useLiquidity(t, processor, LiquidityConfig{
+		Mode: LiquidityActive, Chain: "eth", Seeder: seeder,
+		Ranges: []HeightRange{{Protocol: protocolCurve, From: 100}},
+	})
+
+	block := testBlock(100, 0)
+	block.Assets = []*streamv1.AssetFact{
+		{Address: tokenD, Recognition: recognized, MetadataJson: []byte(`{"Decimals":18}`)},
+		{Address: usdc, Recognition: recognized, MetadataJson: []byte(`{"Decimals":6}`)},
+	}
+	block.BalancePoolsTouched = []*streamv1.TouchedPool{{PoolId: curvePool, Protocol: protocolCurve}}
+
+	out, err := processor.Apply(ctx, block)
+	if err != nil {
+		t.Fatalf("Apply(100) error = %v", err)
+	}
+	if len(seeder.reads) != 1 || seeder.reads[0].PoolID != curvePool {
+		t.Fatalf("seeder reads = %+v, want 1 read for %s", seeder.reads, curvePool)
+	}
+	meta, ok := processor.poolMeta.get(curvePool)
+	if !ok || meta.SnapshotHash != "0xhash" {
+		t.Fatalf("poolMeta = %+v (%t), want SnapshotHash=0xhash", meta, ok)
+	}
+	bal, ok := processor.balances.get(curvePool)
+	if !ok || bal.SnapshotHash != "0xhash" {
+		t.Fatalf("balance = %+v (%t), want SnapshotHash=0xhash", bal, ok)
+	}
+	if processor.hasPending(curvePool) {
+		t.Fatal("pending_reads was not cleared after canonical balance install")
+	}
+	var priced bool
+	for _, p := range out.Prices {
+		if p.Token == tokenD && p.PriceUSD.IsPositive() {
+			priced = true
+		}
+	}
+	if !priced {
+		t.Fatalf("tokenD was not priced from seeded Curve pool: %+v", out.Prices)
+	}
+}
+
+func TestOrphanRegistryPoolHintDoesNotLeakPoolMetaOnFutureRevert(t *testing.T) {
+	ctx := context.Background()
+	const (
+		curvePool = "0xcurve-orphan-hint"
+		tokenE    = "0xeeee000000000000000000000000000000000007"
+	)
+	hints := &stubHintStore{
+		hints: map[string]PoolHint{
+			curvePool: {
+				PoolID: curvePool, Protocol: protocolCurve, DexAddress: "0xorphan-reg",
+				Metadata: []byte(`{"UnderlyingTokens":["0xorphan"]}`),
+			},
+		},
+	}
+	seeder := &stubBalanceSeeder{
+		fn: func(pool PoolSeed) (SeedRead, error) {
+			if pool.Hint == nil {
+				t.Fatal("expected registry_pools hint to be passed to seeder")
+			}
+			// Node is ahead on orphan fork A103.
+			return SeedRead{
+				Kind: seedKindBalance, PoolID: pool.PoolID, Protocol: protocolCurve,
+				Height: 103, Hash: "0xa103",
+				Meta: &model.PoolMeta{
+					Protocol: protocolCurve, PoolAddress: pool.PoolID,
+					Tokens: []string{tokenE, usdc}, SnapshotHeight: 103, SnapshotHash: "0xa103",
+				},
+				Balance: &model.BalancePool{
+					Protocol: protocolCurve, PoolAddress: pool.PoolID,
+					SnapshotHeight: 103, SnapshotHash: "0xa103",
+					Tokens: []string{tokenE, usdc}, Balances: []string{"1000", "1000"},
+					Curve: model.CurveStable,
+				},
+			}, nil
+		},
+	}
+	processor := newTestProcessor(t)
+	useLiquidity(t, processor, LiquidityConfig{
+		Mode: LiquidityActive, Chain: "eth", ChainID: 1, Seeder: seeder, PoolHints: hints,
+		Ranges: []HeightRange{{Protocol: protocolCurve, From: 100}},
+	})
+
+	block100 := testBlock(100, 0)
+	block100.BalancePoolsTouched = []*streamv1.TouchedPool{{PoolId: curvePool, Protocol: protocolCurve}}
+	if _, err := processor.Apply(ctx, block100); err != nil {
+		t.Fatalf("Apply(100) error = %v", err)
+	}
+	if _, ok := processor.poolMeta.get(curvePool); ok {
+		t.Fatal("future/hint poolMeta leaked into height 100")
+	}
+	if _, ok := processor.balances.get(curvePool); ok {
+		t.Fatal("future balance leaked into height 100")
+	}
+	if len(processor.pendingFuture[103]) != 1 {
+		t.Fatalf("pendingFuture[103] = %d, want 1", len(processor.pendingFuture[103]))
+	}
+	if err := processor.Revert(ctx, 99); err != nil {
+		t.Fatalf("Revert(99) error = %v", err)
+	}
+	if _, ok := processor.poolMeta.get(curvePool); ok {
+		t.Fatal("orphan poolMeta remained after Revert")
+	}
+	if len(processor.pendingFuture) != 0 {
+		t.Fatalf("pendingFuture not cleared on Revert: %+v", processor.pendingFuture)
+	}
+}
+
+func TestMultiProtocolCLAMMAndBalanceCutoverIsolation(t *testing.T) {
+	ctx := context.Background()
+	const (
+		v4Pool       = "0x00000000000000000000000000000000000000000000000000000000000000v4"
+		balancerPool = "0xbalancer-legacy"
+		tokenF       = "0xffff000000000000000000000000000000000008"
+	)
+	seeder := &stubBalanceSeeder{
+		fn: func(pool PoolSeed) (SeedRead, error) {
+			if pool.PoolID == v4Pool {
+				return SeedRead{
+					Kind: seedKindCLAMM, PoolID: v4Pool, Protocol: protocolUniswapV4,
+					Fee: model.DynamicFeeFlag, Tokens: [2]string{tokenF, usdc},
+					Height: 105, Hash: "0xhash", SqrtPriceX96: clSqrtAt(-269400),
+					SwapDeltaHooks: true,
+					Ticks:          map[int32]string{-270000: "1000", -268800: "-1000"},
+				}, nil
+			}
+			return SeedRead{
+				Kind: seedKindBalance, PoolID: balancerPool, Protocol: protocolBalancerV2,
+				Height: 105, Hash: "0xhash",
+				Balance: &model.BalancePool{
+					Protocol: protocolBalancerV2, PoolAddress: balancerPool,
+					SnapshotHeight: 105, SnapshotHash: "0xhash",
+					Tokens: []string{tokenF, usdc}, Balances: []string{"1000000000000000000000", "2000000000"},
+					Curve: model.CurveWeighted, Weights: []string{"500000000000000000", "500000000000000000"},
+				},
+			}, nil
+		},
+	}
+	processor := newTestProcessor(t)
+	useLiquidity(t, processor, LiquidityConfig{
+		Mode: LiquidityActive, Chain: "eth", Seeder: seeder,
+		Ranges: []HeightRange{
+			{Protocol: protocolUniswapV4, From: 105},
+			{Protocol: protocolBalancerV2, From: 105},
+		},
+	})
+
+	// Block 104 (pre-cutover): legacy hashless Balancer V2 snapshot prices tokenF.
+	b104 := testBlock(104, 0)
+	b104.Assets = []*streamv1.AssetFact{
+		{Address: tokenF, Recognition: recognized, MetadataJson: []byte(`{"Decimals":18}`)},
+		{Address: usdc, Recognition: recognized, MetadataJson: []byte(`{"Decimals":6}`)},
+	}
+	b104.PoolBalances = []*streamv1.PoolBalanceSnapshot{{
+		PoolId: balancerPool, Protocol: protocolBalancerV2, SnapshotHeight: 104,
+		Tokens: []string{tokenF, usdc}, Balances: []string{"1000000000000000000000", "2000000000"},
+		Curve: model.CurveWeighted, Weights: []string{"500000000000000000", "500000000000000000"},
+	}}
+	if _, err := processor.Apply(ctx, b104); err != nil {
+		t.Fatalf("Apply(104) error = %v", err)
+	}
+
+	// Block 105 (cutover): hashless Balancer V2 is isolated + re-seeded with SnapshotHash,
+	// and Uniswap V4 SwapDeltaHooks is propagated.
+	b105 := testBlock(105, 12, &streamv1.Trade{
+		TransactionHash: "0xtxv4", LogIndex: 1, Protocol: protocolUniswapV4, PoolId: v4Pool,
+		Action: streamv1.TradeAction_TRADE_ACTION_SWAP,
+	})
+	if _, err := processor.Apply(ctx, b105); err != nil {
+		t.Fatalf("Apply(105) error = %v", err)
+	}
+	v4Rec, ok := processor.clamm.get(v4Pool)
+	if !ok || !v4Rec.SwapDeltaHooks || v4Rec.Usable() {
+		t.Fatalf("v4 record = %+v (%t), want SwapDeltaHooks=true and Usable=false", v4Rec, ok)
+	}
+	balRec, ok := processor.balances.get(balancerPool)
+	if !ok || balRec.SnapshotHash != "0xhash" {
+		t.Fatalf("balancer record = %+v (%t), want re-seeded SnapshotHash=0xhash", balRec, ok)
+	}
 }

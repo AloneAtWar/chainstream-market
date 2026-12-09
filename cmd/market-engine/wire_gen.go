@@ -40,6 +40,7 @@ func wireApp(contextContext context.Context, bootstrap *conf.Bootstrap, logger *
 		cleanup()
 		return nil, nil, err
 	}
+	poolHintStore := data.NewPoolHintStore(stateStore)
 	history, cleanup3, err := data.NewHistory(contextContext, storage, market, logger)
 	if err != nil {
 		cleanup2()
@@ -54,7 +55,7 @@ func wireApp(contextContext context.Context, bootstrap *conf.Bootstrap, logger *
 		cleanup()
 		return nil, nil, err
 	}
-	v2, err := server.NewServers(contextContext, v, market, metrics, sources, output, stateStore, history, notifier, logger)
+	v2, err := server.NewServers(contextContext, v, market, metrics, sources, output, stateStore, poolHintStore, history, notifier, logger)
 	if err != nil {
 		cleanup4()
 		cleanup3()

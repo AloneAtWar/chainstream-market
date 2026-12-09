@@ -36,6 +36,7 @@ func NewServers(
 	sources *source.Sources,
 	output biz.Output,
 	state biz.StateStore,
+	poolHints biz.PoolHintStore,
 	history biz.History,
 	notifier biz.Notifier,
 	logger *slog.Logger,
@@ -51,6 +52,7 @@ func NewServers(
 		if err != nil {
 			return nil, fmt.Errorf("chain %s: %w", chain.GetName(), err)
 		}
+		liquidity.PoolHints = poolHints
 		processor, err := biz.NewProcessor(biz.Options{
 			Catalog:               asset.DefaultCatalog(chain.GetChainId()),
 			MinLiquidityUSD:       decimal.NewFromFloat(market.GetMinLiquidityUsd()),
@@ -116,7 +118,10 @@ func liquidityConfig(chain *config.Chain, market *conf.Market, logger *slog.Logg
 		Mode: mode, CutoverHeight: cutover,
 		SyncCallBudget: int(section.GetSyncCallBudget()), ReplayWindow: int(section.GetReplayWindow()),
 		Workers: int(section.GetBackgroundWorkers()), SyncTimeout: section.GetSyncTimeout().AsDuration(),
-		Chain: chain.GetName(),
+		MaxSnapshotAge: section.GetMaxSnapshotAge(), MaxLadderAge: section.GetMaxLadderAge(),
+		LadderIntervalBlocks: section.GetLadderIntervalBlocks(),
+		Chain:                chain.GetName(),
+		ChainID:              chain.GetChainId(),
 	}
 	for _, span := range spans {
 		config.Ranges = append(config.Ranges, biz.HeightRange{

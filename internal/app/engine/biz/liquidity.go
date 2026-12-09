@@ -3,6 +3,7 @@ package biz
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,7 +14,9 @@ import (
 
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/metrics"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/model"
+	"github.com/AloneAtWar/chainstream-market/internal/pkg/rpc"
 	streamv1 "github.com/AloneAtWar/chainstream-market/proto/stream/v1"
+	evmsdk "github.com/AloneAtWar/oh-my-blockchain/chain/evm/sdk"
 	"github.com/shopspring/decimal"
 	"google.golang.org/protobuf/proto"
 )
@@ -22,34 +25,104 @@ const (
 	// LiquidityOff keeps upstream tick snapshots.
 	// LiquidityOff 继续使用上游的 tick 快照。
 	LiquidityOff = "off"
-	// LiquidityShadow reads Uniswap V3 itself and compares that with the
+	// LiquidityShadow reads supported pools itself and compares that with the
 	// upstream snapshot. It does not write the new state kinds.
-	// LiquidityShadow 自己读取 Uniswap V3 并和上游快照比对，不写新的状态种类。
+	// LiquidityShadow 自己读取支持的池子并和上游快照比对，不写新的状态种类。
 	LiquidityShadow = "shadow"
 	// LiquidityActive replaces upstream snapshots inside the configured ranges.
 	// LiquidityActive 在配置的区间内用内置读取替换上游快照。
 	LiquidityActive = "active"
 
-	protocolUniswapV3 = "uniswap_v3"
+	protocolUniswapV3         = "uniswap_v3"
+	protocolPancakeswapV3     = "pancakeswap_v3"
+	protocolUniswapV4         = "uniswap_v4"
+	protocolPancakeswapV4     = "pancakeswap_v4"
+	protocolCurve             = "curve"
+	protocolCurveStableSwapNG = "curve_stableswap_ng"
+	protocolCurveTwoCryptoNG  = "curve_twocrypto_ng"
+	protocolCurveTriCryptoNG  = "curve_tricrypto_ng"
+	protocolBalancerV2        = "balancer_v2"
+	protocolBalancerV3        = "balancer_v3"
+
+	seedKindCLAMM   = "clamm"
+	seedKindBalance = "balance"
 )
+
+func isCLAMMProtocol(protocol string) bool {
+	switch protocol {
+	case protocolUniswapV3, protocolPancakeswapV3, protocolUniswapV4, protocolPancakeswapV4:
+		return true
+	default:
+		return false
+	}
+}
+
+func isBalanceProtocol(protocol string) bool {
+	switch protocol {
+	case protocolCurve, protocolCurveStableSwapNG, protocolCurveTwoCryptoNG,
+		protocolCurveTriCryptoNG, protocolBalancerV2, protocolBalancerV3:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSupportedSeedProtocol(protocol string) bool {
+	return isCLAMMProtocol(protocol) || isBalanceProtocol(protocol)
+}
 
 // ErrDefer means one pool needs more calls than the block's sync budget, so
 // the read continues in the background.
 // ErrDefer 表示这个池子需要的调用超过了本块的同步预算，读取改到后台继续。
 var ErrDefer = errors.New("liquidity: pool exceeds the sync call budget")
 
-// LiquidityConfig selects how this process seeds Uniswap V3 tick tables.
-// LiquidityConfig 选择本进程如何为 Uniswap V3 播种 tick 表。
+var (
+	errDeterministicSeed = errors.New("liquidity: deterministic seed failure")
+	errSeedRPC           = errors.New("liquidity: seed RPC failed")
+)
+
+func isCircuitTrippingError(err error) bool {
+	return !errors.Is(err, context.Canceled) && (errors.Is(err, errSeedRPC) ||
+		errors.Is(err, rpc.ErrRateLimited) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, evmsdk.ErrStateReadUnstable))
+}
+
+// LiquidityConfig selects how this process seeds CLAMM and balance pools.
+// LiquidityConfig 选择本进程如何为 CLAMM 池和余额池播种。
 type LiquidityConfig struct {
-	Mode           string
-	CutoverHeight  int64
-	Ranges         []HeightRange
-	SyncCallBudget int
-	ReplayWindow   int
-	Workers        int
-	SyncTimeout    time.Duration
-	Chain          string
-	Seeder         TickSeeder
+	Mode                 string
+	CutoverHeight        int64
+	Ranges               []HeightRange
+	SyncCallBudget       int
+	ReplayWindow         int
+	Workers              int
+	SyncTimeout          time.Duration
+	MaxSnapshotAge       int64
+	MaxLadderAge         int64
+	LadderIntervalBlocks int64
+	Chain                string
+	ChainID              uint64
+	Seeder               TickSeeder
+	PoolHints            PoolHintStore
+}
+
+// PoolHint is an unverified pool location hint from registry_pools. It is used
+// only to locate the pool and never trusted into pool_meta without on-chain
+// verification at the same readHash.
+//
+// PoolHint 是来自 registry_pools 的未校验池子定位提示，仅用于定位，必须经同一 readHash 链上校验后才可写入 pool_meta。
+type PoolHint struct {
+	PoolID      string
+	PoolAddress string
+	Protocol    string
+	DexAddress  string
+	Metadata    []byte
+}
+
+// PoolHintStore looks up unverified pool location hints.
+// PoolHintStore 查询未校验的池子定位提示。
+type PoolHintStore interface {
+	LookupPoolHint(ctx context.Context, chainID uint64, poolID string) (PoolHint, bool, error)
 }
 
 // HeightRange is an inclusive start and exclusive end. End 0 means no end.
@@ -63,23 +136,31 @@ type HeightRange struct {
 // PoolSeed identifies one pool a seeder should read.
 // PoolSeed 是播种器要读取的一个池子。
 type PoolSeed struct {
-	PoolID   string
-	Protocol string
-	Fee      uint32
+	PoolID               string
+	Protocol             string
+	Fee                  uint32
+	PrevLadderHeight     int64
+	LadderIntervalBlocks int64
+	Meta                 *model.PoolMeta
+	Hint                 *PoolHint
 }
 
-// SeedRead is a tick table locked to one block hash.
-// SeedRead 是锁定在某一个区块哈希上的 tick 表。
+// SeedRead is a CLAMM tick table or balance-pool snapshot locked to one block hash.
+// SeedRead 是锁定在某一个区块哈希上的 CLAMM tick 表或余额池快照。
 type SeedRead struct {
-	PoolID       string
-	Protocol     string
-	Fee          uint32
-	Tokens       [2]string
-	Height       int64
-	Hash         string
-	SqrtPriceX96 string
-	Ticks        map[int32]string
-	Calls        int
+	Kind           string
+	PoolID         string
+	Protocol       string
+	Fee            uint32
+	Tokens         [2]string
+	Height         int64
+	Hash           string
+	SqrtPriceX96   string
+	SwapDeltaHooks bool
+	Ticks          map[int32]string
+	Balance        *model.BalancePool
+	Meta           *model.PoolMeta
+	Calls          int
 }
 
 // TickSeeder reads one pool. budget is the calls still allowed in this
@@ -91,14 +172,14 @@ type TickSeeder interface {
 }
 
 type pendingRead struct {
-	Protocol        string `json:"protocol"`
-	Kind            string `json:"kind"`
-	Priority        int    `json:"priority"`
-	Reason          string `json:"reason"`
-	EnqueuedHeight  int64  `json:"enqueued_height"`
-	EnqueueSeq      int64  `json:"enqueue_seq"`
-	Attempts        int    `json:"attempts"`
-	NextRetryHeight int64  `json:"next_retry_height"`
+	Protocol          string `json:"protocol"`
+	Priority          int    `json:"priority"`
+	Reason            string `json:"reason"`
+	EnqueuedHeight    int64  `json:"enqueued_height"`
+	EnqueueSeq        int64  `json:"enqueue_seq"`
+	Attempts          int    `json:"attempts"`
+	NextRetryHeight   int64  `json:"next_retry_height"`
+	LastTouchedHeight int64  `json:"last_touched_height,omitempty"`
 }
 
 type pendingInvalidation struct {
@@ -106,9 +187,10 @@ type pendingInvalidation struct {
 }
 
 type canonicalBlock struct {
-	Height int64
-	Hash   string
-	Trades []*streamv1.Trade
+	Height         int64
+	Hash           string
+	Trades         []*streamv1.Trade
+	BalanceTouches map[string]struct{}
 }
 
 type shadowTable struct {
@@ -116,6 +198,13 @@ type shadowTable struct {
 	Ticks     map[int32]string
 	TipHeight int64
 	TipHash   string
+}
+
+type shadowBalance struct {
+	Record    model.BalancePool
+	TipHeight int64
+	TipHash   string
+	Compared  bool
 }
 
 type seedDelivery struct {
@@ -189,6 +278,9 @@ func (config LiquidityConfig) validate() error {
 	if config.SyncCallBudget < 0 || config.ReplayWindow < 0 || config.Workers < 0 {
 		return errors.New("market: liquidity budget, window and workers must not be negative")
 	}
+	if config.MaxSnapshotAge < 0 || config.MaxLadderAge < 0 {
+		return errors.New("market: liquidity max_snapshot_age and max_ladder_age must not be negative")
+	}
 	return nil
 }
 
@@ -237,15 +329,34 @@ func (processor *Processor) seedTimeout() time.Duration {
 	return 2 * time.Second
 }
 
+func (processor *Processor) ladderInterval() int64 {
+	if processor.liquidity.LadderIntervalBlocks == 0 {
+		return 10
+	}
+	return processor.liquidity.LadderIntervalBlocks
+}
+
 // activeAt reports whether built-in seeding owns protocol at height.
 func (processor *Processor) activeAt(protocol string, height int64) bool {
-	if processor.liquidity.Mode != LiquidityActive || protocol != protocolUniswapV3 {
+	if processor.liquidity.Mode != LiquidityActive || !isSupportedSeedProtocol(protocol) {
 		return false
 	}
 	for _, span := range processor.liquidity.ranges() {
-		if span.Protocol != "" && span.Protocol != protocolUniswapV3 {
+		if span.Protocol != "" && span.Protocol != protocol {
 			continue
 		}
+		if height >= span.From && (span.To == 0 || height < span.To) {
+			return true
+		}
+	}
+	return false
+}
+
+func (processor *Processor) anyActiveAt(height int64) bool {
+	if processor.liquidity.Mode != LiquidityActive {
+		return false
+	}
+	for _, span := range processor.liquidity.ranges() {
 		if height >= span.From && (span.To == 0 || height < span.To) {
 			return true
 		}
@@ -287,22 +398,22 @@ func (processor *Processor) bumpEpoch() {
 	processor.pendingFuture = map[int64][]SeedRead{}
 }
 
-func (processor *Processor) openHeight(height int64, hash string, tables map[string]struct{}) {
-	processor.drainSeeds(height, hash, tables, nil)
-	processor.installFuture(height, hash, tables)
+func (processor *Processor) openHeight(height int64, hash string, tables, touched map[string]struct{}) {
+	processor.drainSeeds(height, hash, tables, touched, nil)
+	processor.installFuture(height, hash, tables, touched)
 	processor.isolateActive(height, tables)
 }
 
 func (processor *Processor) isolateActive(height int64, tables map[string]struct{}) {
-	if !processor.activeAt(protocolUniswapV3, height) {
+	if !processor.anyActiveAt(height) {
 		return
 	}
-	entered := height == 0 || !processor.activeAt(protocolUniswapV3, height-1)
 	for _, id := range slices.Sorted(maps.Keys(processor.clamm.values)) {
 		record := processor.clamm.values[id]
-		if record.Protocol != protocolUniswapV3 {
+		if !processor.activeAt(record.Protocol, height) {
 			continue
 		}
+		entered := height == 0 || !processor.activeAt(record.Protocol, height-1)
 		hashless := !record.Stale && record.SnapshotHash == ""
 		if hashless {
 			processor.markStale(height, id, record, "cutover")
@@ -317,7 +428,7 @@ func (processor *Processor) isolateActive(height int64, tables map[string]struct
 			processor.dropPoolPrices(height, id)
 		}
 		if (hashless || revoke) && !processor.hasPending(id) {
-			processor.enqueueRead(height, id, protocolUniswapV3, "cutover")
+			processor.enqueueRead(height, id, record.Protocol, "cutover")
 		}
 		if !revoke {
 			continue
@@ -327,6 +438,18 @@ func (processor *Processor) isolateActive(height int64, tables map[string]struct
 			continue
 		}
 		processor.clearDerived(height, id)
+	}
+	for _, id := range slices.Sorted(maps.Keys(processor.balances.values)) {
+		record := processor.balances.values[id]
+		if !processor.activeAt(record.Protocol, height) || record.SnapshotHash != "" {
+			continue
+		}
+		processor.dropPoolPrices(height, id)
+		processor.balances.remove(height, id)
+		delete(processor.balanceEdges, id)
+		if !processor.hasPending(id) {
+			processor.enqueueRead(height, id, record.Protocol, "cutover")
+		}
 	}
 }
 
@@ -379,16 +502,20 @@ func (processor *Processor) enqueueRead(height int64, id, protocol, reason strin
 	if processor.liquidity.Mode == LiquidityShadow {
 		current, ok := processor.shadowPending[id]
 		if ok {
+			if height > current.LastTouchedHeight {
+				current.LastTouchedHeight = height
+			}
 			if priority < current.Priority {
 				current.Priority, current.Reason = priority, reason
-				processor.shadowPending[id] = current
 			}
+			processor.shadowPending[id] = current
 			return
 		}
 		processor.enqueueSeq++
 		processor.shadowPending[id] = pendingRead{
-			Protocol: protocol, Kind: "clamm", Priority: priority, Reason: reason,
+			Protocol: protocol, Priority: priority, Reason: reason,
 			EnqueuedHeight: height, EnqueueSeq: processor.enqueueSeq, NextRetryHeight: height,
+			LastTouchedHeight: height,
 		}
 		return
 	}
@@ -396,16 +523,25 @@ func (processor *Processor) enqueueRead(height int64, id, protocol, reason strin
 		return
 	}
 	if current, ok := processor.pending.get(id); ok {
+		changed := false
+		if height > current.LastTouchedHeight {
+			current.LastTouchedHeight = height
+			changed = true
+		}
 		if priority < current.Priority {
 			current.Priority, current.Reason = priority, reason
+			changed = true
+		}
+		if changed {
 			processor.pending.set(height, id, current)
 		}
 		return
 	}
 	processor.enqueueSeq++
 	processor.pending.set(height, id, pendingRead{
-		Protocol: protocol, Kind: "clamm", Priority: priority, Reason: reason,
+		Protocol: protocol, Priority: priority, Reason: reason,
 		EnqueuedHeight: height, EnqueueSeq: processor.enqueueSeq, NextRetryHeight: height,
+		LastTouchedHeight: height,
 	})
 }
 
@@ -424,14 +560,49 @@ func (processor *Processor) dropPoolPrices(height int64, poolID string) {
 	writeInvalidation := false
 	if record, ok := processor.clamm.get(poolID); ok {
 		writeInvalidation = processor.activeAt(record.Protocol, height)
+	} else if record, ok := processor.balances.get(poolID); ok {
+		writeInvalidation = processor.activeAt(record.Protocol, height)
 	}
 	removed := map[string]struct{}{}
 	for token, price := range processor.prices.values {
 		if price.FromOracle || price.Pool != poolID {
 			continue
 		}
-		processor.prices.remove(height, token)
 		removed[token] = struct{}{}
+	}
+	processor.revokePriceSubgraph(height, removed)
+	if !writeInvalidation {
+		return
+	}
+	for token := range removed {
+		processor.invalidations.set(height, token, pendingInvalidation{Height: height})
+		processor.publishLoss[token] = struct{}{}
+	}
+}
+
+func (processor *Processor) expirePrices(height int64, touched map[string]struct{}) {
+	removed := map[string]struct{}{}
+	for token, price := range processor.prices.values {
+		if price.FromOracle || price.ExpiresAfter <= 0 || height <= price.ExpiresAfter {
+			continue
+		}
+		removed[token] = struct{}{}
+	}
+	if len(removed) == 0 {
+		return
+	}
+	processor.revokePriceSubgraph(height, removed)
+	for token := range removed {
+		touched[token] = struct{}{}
+		if processor.liquidity.Mode == LiquidityActive {
+			processor.publishLoss[token] = struct{}{}
+		}
+	}
+}
+
+func (processor *Processor) revokePriceSubgraph(height int64, removed map[string]struct{}) {
+	for token := range removed {
+		processor.prices.remove(height, token)
 	}
 	for changed := true; changed; {
 		changed = false
@@ -447,13 +618,6 @@ func (processor *Processor) dropPoolPrices(height int64, poolID string) {
 			changed = true
 		}
 	}
-	if !writeInvalidation {
-		return
-	}
-	for token := range removed {
-		processor.invalidations.set(height, token, pendingInvalidation{Height: height})
-		processor.publishLoss[token] = struct{}{}
-	}
 }
 
 func (processor *Processor) collectInvalidations(height int64, touched map[string]struct{}) {
@@ -466,7 +630,16 @@ func (processor *Processor) collectInvalidations(height int64, touched map[strin
 
 func (processor *Processor) rememberBlock(block *streamv1.BlockEvent) {
 	snap := canonicalBlock{Height: block.GetBlockHeight(), Hash: block.GetBlockHash()}
+	if processor.liquidity.Mode == LiquidityShadow {
+		snap.BalanceTouches = make(map[string]struct{}, len(block.GetBalancePoolsTouched()))
+		for _, pool := range block.GetBalancePoolsTouched() {
+			snap.BalanceTouches[normalize(pool.GetPoolId())] = struct{}{}
+		}
+	}
 	for _, trade := range block.GetTrades() {
+		if snap.BalanceTouches != nil && isBalanceProtocol(normalize(trade.GetProtocol())) {
+			snap.BalanceTouches[normalize(trade.GetPoolId())] = struct{}{}
+		}
 		if trade.GetLiquidityRange() == nil && trade.GetPoolState().GetSqrtPriceX96() == "" {
 			continue
 		}
@@ -541,32 +714,118 @@ func (processor *Processor) wakeCLAMM(learned, tables map[string]struct{}) {
 	}
 }
 
-func (processor *Processor) seedOutstanding(ctx context.Context, height int64, hash string, block *streamv1.BlockEvent, tables map[string]struct{}) error {
+func (processor *Processor) recordPoolFacts(height int64, block *streamv1.BlockEvent) {
+	if processor.liquidity.Mode != LiquidityActive {
+		return
+	}
+	for _, fact := range block.GetPools() {
+		proto := normalize(fact.GetProtocol())
+		if !processor.activeAt(proto, height) {
+			continue
+		}
+		id := normalize(fact.GetPoolId())
+		if existing, ok := processor.poolMeta.get(id); id == "" || ok && existing.SnapshotHash != "" {
+			continue
+		}
+		tokens := make([]string, len(fact.GetTokenAddresses()))
+		for i, t := range fact.GetTokenAddresses() {
+			tokens[i] = normalize(t)
+		}
+		meta := model.PoolMeta{
+			Protocol:       proto,
+			PoolAddress:    id,
+			Tokens:         tokens,
+			Metadata:       slices.Clone(fact.GetMetadataJson()),
+			SnapshotHeight: height,
+		}
+		if len(fact.GetMetadataJson()) > 0 {
+			var parsed struct {
+				VaultAddress     string   `json:"VaultAddress"`
+				PoolAddress      string   `json:"PoolAddress"`
+				UnderlyingTokens []string `json:"UnderlyingTokens"`
+				LPToken          string   `json:"LPToken"`
+				Meta             bool     `json:"Meta"`
+			}
+			if err := json.Unmarshal(fact.GetMetadataJson(), &parsed); err == nil {
+				if parsed.VaultAddress != "" {
+					meta.Vault = normalize(parsed.VaultAddress)
+				}
+				if parsed.PoolAddress != "" {
+					meta.PoolAddress = normalize(parsed.PoolAddress)
+				}
+				if parsed.LPToken != "" {
+					meta.BasePool = normalize(parsed.LPToken)
+				}
+				meta.Metapool = parsed.Meta
+				for _, u := range parsed.UnderlyingTokens {
+					meta.BaseTokens = append(meta.BaseTokens, normalize(u))
+				}
+			}
+		}
+		processor.poolMeta.set(height, id, meta)
+	}
+}
+
+func (processor *Processor) seedOutstanding(ctx context.Context, height int64, hash string, block *streamv1.BlockEvent, tables, touched map[string]struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	processor.drainSeeds(height, hash, tables, block)
+	processor.drainSeeds(height, hash, tables, touched, block)
 	if processor.liquidity.Mode == LiquidityOff || processor.liquidity.Seeder == nil {
 		processor.notePending()
 		return ctx.Err()
 	}
-	if processor.liquidity.Mode == LiquidityActive && !processor.activeAt(protocolUniswapV3, height) {
+	if processor.liquidity.Mode == LiquidityActive && !processor.anyActiveAt(height) {
 		processor.notePending()
 		return ctx.Err()
 	}
-	seen := make(map[string]struct{})
-	for _, trade := range block.GetTrades() {
-		if normalize(trade.GetProtocol()) != protocolUniswapV3 {
+	seenCLAMM := make(map[string]struct{})
+	seenBalance := make(map[string]struct{})
+	for _, tp := range block.GetBalancePoolsTouched() {
+		proto := normalize(tp.GetProtocol())
+		if !isBalanceProtocol(proto) {
 			continue
 		}
+		if processor.liquidity.Mode == LiquidityActive && !processor.activeAt(proto, height) {
+			continue
+		}
+		id := normalize(tp.GetPoolId())
+		if id == "" {
+			continue
+		}
+		if _, ok := seenBalance[id]; ok {
+			continue
+		}
+		seenBalance[id] = struct{}{}
+		processor.enqueueRead(height, id, proto, "touched")
+	}
+	for _, trade := range block.GetTrades() {
+		proto := normalize(trade.GetProtocol())
 		id := normalize(trade.GetPoolId())
 		if id == "" {
 			continue
 		}
-		if _, ok := seen[id]; ok {
+		if isBalanceProtocol(proto) {
+			if processor.liquidity.Mode == LiquidityActive && !processor.activeAt(proto, height) {
+				continue
+			}
+			if _, ok := seenBalance[id]; ok {
+				continue
+			}
+			seenBalance[id] = struct{}{}
+			processor.enqueueRead(height, id, proto, "touched")
 			continue
 		}
-		seen[id] = struct{}{}
+		if !isCLAMMProtocol(proto) {
+			continue
+		}
+		if processor.liquidity.Mode == LiquidityActive && !processor.activeAt(proto, height) {
+			continue
+		}
+		if _, ok := seenCLAMM[id]; ok {
+			continue
+		}
+		seenCLAMM[id] = struct{}{}
 		record, ok := processor.clamm.get(id)
 		if ok && record.Usable() && record.SnapshotHash != "" {
 			continue
@@ -576,7 +835,7 @@ func (processor *Processor) seedOutstanding(ctx context.Context, height int64, h
 				continue
 			}
 		}
-		processor.enqueueRead(height, id, protocolUniswapV3, "touched")
+		processor.enqueueRead(height, id, proto, "touched")
 	}
 	budget := processor.syncBudget()
 	seedCtx, cancel := context.WithTimeout(ctx, processor.seedTimeout())
@@ -591,7 +850,7 @@ func (processor *Processor) seedOutstanding(ctx context.Context, height int64, h
 		if !processor.circuitAllows(height) {
 			break
 		}
-		pool := processor.poolSeed(id)
+		pool := processor.poolSeedWithHint(seedCtx, id)
 		probe := processor.circuitHalfOpen(height)
 		if budget <= 0 || seedCtx.Err() != nil {
 			if err := ctx.Err(); err != nil {
@@ -624,19 +883,17 @@ func (processor *Processor) seedOutstanding(ctx context.Context, height int64, h
 				continue
 			}
 			budget -= seedCalls(read)
-			processor.circuitFailure(height)
+			processor.seedFailed(height, id, err)
 			if timedOut {
-				processor.noteFailure(height, id, err)
 				if processor.circuitFailures < 3 {
 					processor.startBackground(ctx, pool)
 				}
 				continue
 			}
-			processor.noteFailure(height, id, err)
 			continue
 		}
 		budget -= seedCalls(read)
-		processor.acceptRead(height, hash, read, tables, block)
+		processor.acceptRead(height, hash, read, tables, touched, block)
 		processor.circuitSuccess()
 	}
 	processor.notePending()
@@ -666,10 +923,41 @@ func (processor *Processor) poolSeed(id string) PoolSeed {
 		}
 		seed.Fee = record.Fee
 	}
-	if seed.Protocol == "" {
-		seed.Protocol = protocolUniswapV3
+	if meta, ok := processor.poolMeta.get(id); ok {
+		copyMeta := meta
+		seed.Meta = &copyMeta
+		if seed.Protocol == "" && meta.Protocol != "" {
+			seed.Protocol = meta.Protocol
+		}
 	}
 	return seed
+}
+
+func (processor *Processor) poolSeedWithHint(ctx context.Context, id string) PoolSeed {
+	seed := processor.poolSeed(id)
+	if seed.Meta == nil && processor.liquidity.Mode == LiquidityActive && processor.liquidity.PoolHints != nil {
+		if hint, ok, err := processor.liquidity.PoolHints.LookupPoolHint(ctx, processor.liquidity.ChainID, id); err == nil && ok {
+			seed.Hint = &hint
+			if seed.Protocol == "" {
+				seed.Protocol = normalize(hint.Protocol)
+			}
+		}
+	}
+	if isBalanceProtocol(seed.Protocol) {
+		prev, _ := processor.balances.get(id)
+		seed.PrevLadderHeight = prev.LadderHeight
+		seed.LadderIntervalBlocks = processor.ladderInterval()
+	}
+	return seed
+}
+
+func (processor *Processor) seedFailed(height int64, id string, err error) {
+	if isCircuitTrippingError(err) {
+		processor.circuitFailure(height)
+	} else {
+		processor.circuitProbe = false
+	}
+	processor.noteFailure(height, id, err)
 }
 
 func (processor *Processor) due(height int64) []string {
@@ -761,16 +1049,13 @@ func (processor *Processor) startBackground(ctx context.Context, pool PoolSeed) 
 	return true
 }
 
-func (processor *Processor) drainSeeds(height int64, hash string, tables map[string]struct{}, block *streamv1.BlockEvent) {
+func (processor *Processor) drainSeeds(height int64, hash string, tables, touched map[string]struct{}, block *streamv1.BlockEvent) {
 	if processor.seedResults == nil {
 		return
 	}
 	for {
 		select {
 		case delivery := <-processor.seedResults:
-			if errors.Is(delivery.err, context.Canceled) {
-				processor.circuitProbe = false
-			}
 			// An older attempt must not clear a read that started after the reorg.
 			if started, ok := processor.inFlight[delivery.pool]; ok && started == delivery.epoch {
 				delete(processor.inFlight, delivery.pool)
@@ -780,13 +1065,14 @@ func (processor *Processor) drainSeeds(height int64, hash string, tables map[str
 				continue
 			}
 			if delivery.err != nil {
-				if !errors.Is(delivery.err, context.Canceled) {
-					processor.circuitFailure(height)
-					processor.noteFailure(height, delivery.pool, delivery.err)
+				if errors.Is(delivery.err, context.Canceled) {
+					processor.circuitProbe = false
+				} else {
+					processor.seedFailed(height, delivery.pool, delivery.err)
 				}
 				continue
 			}
-			processor.acceptRead(height, hash, delivery.read, tables, block)
+			processor.acceptRead(height, hash, delivery.read, tables, touched, block)
 			processor.circuitSuccess()
 		default:
 			return
@@ -794,12 +1080,30 @@ func (processor *Processor) drainSeeds(height int64, hash string, tables map[str
 	}
 }
 
-func (processor *Processor) acceptRead(height int64, hash string, read SeedRead, tables map[string]struct{}, block *streamv1.BlockEvent) {
-	if read.PoolID == "" || !processor.seedingNow(height) {
+func (processor *Processor) acceptRead(height int64, hash string, read SeedRead, tables, touched map[string]struct{}, block *streamv1.BlockEvent) {
+	if read.PoolID == "" || !processor.seedingReadNow(height, read.Protocol) {
 		return
 	}
 	if processor.liquidity.Mode == LiquidityShadow {
 		processor.installShadow(height, hash, read)
+		return
+	}
+	if read.Kind == seedKindBalance || read.Balance != nil {
+		switch {
+		case read.Height > height:
+			processor.queueFuture(height, read)
+		case read.Height == height && read.Hash == hash:
+			processor.installBalance(height, read, touched)
+		case read.Height == height:
+			processor.noteFailure(height, read.PoolID, errors.New("seed hash does not match the canonical block"))
+		default:
+			snap, found := processor.blockAt(read.Height)
+			if !found || snap.Hash != read.Hash {
+				processor.noteFailure(height, read.PoolID, errors.New("balance snapshot cannot be verified on the canonical branch"))
+				return
+			}
+			processor.installBalance(height, read, touched)
+		}
 		return
 	}
 	switch {
@@ -831,29 +1135,30 @@ func (processor *Processor) parked(id string) bool {
 	return false
 }
 
-func (processor *Processor) seedingNow(height int64) bool {
+func (processor *Processor) seedingReadNow(height int64, protocol string) bool {
 	switch processor.liquidity.Mode {
 	case LiquidityShadow:
 		return true
 	case LiquidityActive:
-		return processor.activeAt(protocolUniswapV3, height)
+		return processor.activeAt(protocol, height)
 	default:
 		return false
 	}
 }
 
-func (processor *Processor) installFuture(height int64, hash string, tables map[string]struct{}) {
+func (processor *Processor) installFuture(height int64, hash string, tables, touched map[string]struct{}) {
 	reads := processor.pendingFuture[height]
 	delete(processor.pendingFuture, height)
-	if !processor.seedingNow(height) {
-		return
-	}
 	for _, read := range reads {
-		if read.Hash != hash {
+		if read.Hash != hash || !processor.seedingReadNow(height, read.Protocol) {
 			continue
 		}
 		if processor.liquidity.Mode == LiquidityShadow {
 			processor.installShadow(height, hash, read)
+			continue
+		}
+		if read.Kind == seedKindBalance || read.Balance != nil {
+			processor.installBalance(height, read, touched)
 			continue
 		}
 		processor.installTable(height, read, read.Height, tables)
@@ -893,13 +1198,16 @@ func (processor *Processor) installTable(journalHeight int64, read SeedRead, cov
 	id := read.PoolID
 	record := model.CLAMMPool{
 		Protocol: read.Protocol, Fee: read.Fee, SnapshotHeight: read.Height, SnapshotHash: read.Hash,
-		SqrtPriceX96: read.SqrtPriceX96, Tokens: read.Tokens,
+		SqrtPriceX96: read.SqrtPriceX96, SwapDeltaHooks: read.SwapDeltaHooks, Tokens: read.Tokens,
 	}
 	if record.Protocol == "" {
 		record.Protocol = protocolUniswapV3
 	}
 	if covered > read.Height {
 		record.AppliedThrough = covered
+	}
+	if read.Meta != nil {
+		processor.poolMeta.set(journalHeight, id, *read.Meta)
 	}
 	next := map[int32]string{}
 	for tick, net := range read.Ticks {
@@ -933,6 +1241,70 @@ func (processor *Processor) installTable(journalHeight int64, read SeedRead, cov
 	processor.clearPending(journalHeight, id)
 }
 
+func (processor *Processor) installBalance(journalHeight int64, read SeedRead, touched map[string]struct{}) {
+	if read.Balance == nil {
+		return
+	}
+	id := normalize(read.PoolID)
+	if id == "" {
+		return
+	}
+	if prev, ok := processor.balances.get(id); ok && prev.SnapshotHeight > read.Height {
+		// Newer snapshot already installed; still clear pending if nothing touched it after prev.
+		if p, has := processor.pending.get(id); !has || p.LastTouchedHeight <= prev.SnapshotHeight {
+			processor.clearPending(journalHeight, id)
+		}
+		return
+	}
+	record := *read.Balance
+	record.Protocol = normalize(record.Protocol)
+	record.PoolAddress = normalize(record.PoolAddress)
+	record.SnapshotHeight = read.Height
+	record.SnapshotHash = read.Hash
+	tokens := make([]string, len(record.Tokens))
+	for i, t := range record.Tokens {
+		tokens[i] = normalize(t)
+	}
+	record.Tokens = tokens
+	record.Balances = slices.Clone(record.Balances)
+	record.Weights = slices.Clone(record.Weights)
+	record.Rates = slices.Clone(record.Rates)
+	if len(record.Ladders) > 0 {
+		record.LadderHeight = read.Height
+	} else if prev, ok := processor.balances.get(id); ok && prev.Curve == record.Curve && slices.Equal(prev.Tokens, record.Tokens) {
+		record.Ladders, record.LadderHeight = prev.Ladders, prev.LadderHeight
+	}
+	for i := range record.Derived {
+		record.Derived[i].Token = normalize(record.Derived[i].Token)
+		for j := range record.Derived[i].Underlyings {
+			record.Derived[i].Underlyings[j] = normalize(record.Derived[i].Underlyings[j])
+		}
+	}
+	if read.Meta != nil {
+		processor.poolMeta.set(journalHeight, id, *read.Meta)
+	}
+	processor.balances.set(journalHeight, id, record)
+	delete(processor.balanceEdges, id)
+	processor.indexBalancePool(id, record)
+	if touched != nil {
+		for _, token := range record.Tokens {
+			touched[processor.options.Catalog.Canonical(token)] = struct{}{}
+		}
+		for _, derived := range record.Derived {
+			touched[processor.options.Catalog.Canonical(derived.Token)] = struct{}{}
+		}
+	}
+	if p, ok := processor.pending.get(id); ok && p.LastTouchedHeight > read.Height {
+		// Pool was touched after this read point; keep pending_reads for a fresh post-touch read.
+		p.Attempts = 0
+		p.NextRetryHeight = journalHeight
+		p.Reason = "touched"
+		processor.pending.set(journalHeight, id, p)
+		return
+	}
+	processor.clearPending(journalHeight, id)
+}
+
 // installShadow folds a read into the shadow chain. A read of an earlier
 // block is replayed to the parent of height. finishShadow then applies this
 // block, so the comparison is the end of block height rather than the raw
@@ -945,9 +1317,29 @@ func (processor *Processor) installShadow(height int64, hash string, read SeedRe
 	if read.Height == height && read.Hash != hash {
 		return
 	}
+	if read.Kind == seedKindBalance || read.Balance != nil {
+		if read.Balance == nil {
+			return
+		}
+		tipHash := read.Hash
+		if read.Height < height {
+			snap, found := processor.blockAt(read.Height)
+			if !found || snap.Hash != read.Hash {
+				return
+			}
+			tipHash = snap.Hash
+		}
+		processor.shadowBalances[read.PoolID] = shadowBalance{
+			Record: *read.Balance, TipHeight: read.Height, TipHash: tipHash,
+		}
+		if processor.shadowPending[read.PoolID].LastTouchedHeight <= read.Height {
+			delete(processor.shadowPending, read.PoolID)
+		}
+		return
+	}
 	record := model.CLAMMPool{
 		Protocol: read.Protocol, Fee: read.Fee, SnapshotHeight: read.Height, SnapshotHash: read.Hash,
-		SqrtPriceX96: read.SqrtPriceX96, Tokens: read.Tokens,
+		SqrtPriceX96: read.SqrtPriceX96, SwapDeltaHooks: read.SwapDeltaHooks, Tokens: read.Tokens,
 	}
 	ticks := maps.Clone(read.Ticks)
 	if ticks == nil {
@@ -1005,7 +1397,7 @@ func (processor *Processor) finishShadow(block *streamv1.BlockEvent) {
 		}
 	}
 	for _, snapshot := range block.GetTickSnapshots() {
-		if snapshot.GetProtocol() != protocolUniswapV3 {
+		if !isCLAMMProtocol(normalize(snapshot.GetProtocol())) {
 			continue
 		}
 		id := normalize(snapshot.GetPoolId())
@@ -1013,6 +1405,45 @@ func (processor *Processor) finishShadow(block *streamv1.BlockEvent) {
 			continue
 		}
 		if _, ok := compared[id]; ok {
+			continue
+		}
+		metrics.LiquidityShadow.WithLabelValues(chain, "unpaired").Inc()
+	}
+	comparedBal := map[string]struct{}{}
+	cutoff := height - int64(processor.replayWindow())
+	for id, shadow := range processor.shadowBalances {
+		if shadow.TipHeight < cutoff {
+			delete(processor.shadowBalances, id)
+			continue
+		}
+		if shadow.Compared || shadow.TipHeight > height {
+			continue
+		}
+		if snap, found := processor.blockAt(shadow.TipHeight); !found || snap.Hash != shadow.TipHash {
+			continue
+		}
+		main, ok := processor.balances.get(id)
+		comparedBal[id] = struct{}{}
+		switch shadowBalanceResult(main, ok && processor.balanceUnchanged(id, main.SnapshotHeight, shadow.TipHeight), shadow) {
+		case "match":
+			metrics.LiquidityShadow.WithLabelValues(chain, "match").Inc()
+		case "differ":
+			metrics.LiquidityShadow.WithLabelValues(chain, "differ").Inc()
+		default:
+			metrics.LiquidityShadow.WithLabelValues(chain, "unpaired").Inc()
+		}
+		shadow.Compared = true
+		processor.shadowBalances[id] = shadow
+	}
+	for _, snapshot := range block.GetPoolBalances() {
+		if !isBalanceProtocol(normalize(snapshot.GetProtocol())) {
+			continue
+		}
+		id := normalize(snapshot.GetPoolId())
+		if id == "" {
+			continue
+		}
+		if _, ok := comparedBal[id]; ok {
 			continue
 		}
 		metrics.LiquidityShadow.WithLabelValues(chain, "unpaired").Inc()
@@ -1053,6 +1484,41 @@ func (processor *Processor) revertShadow(rollbackTo int64) {
 			delete(processor.shadow, id)
 		}
 	}
+	for id, bal := range processor.shadowBalances {
+		if bal.TipHeight > rollbackTo || bal.Record.SnapshotHeight > rollbackTo {
+			delete(processor.shadowBalances, id)
+		}
+	}
+}
+
+func (processor *Processor) balanceUnchanged(id string, snapshotHeight, height int64) bool {
+	if snapshotHeight > height || height-snapshotHeight > int64(len(processor.recent)) {
+		return false
+	}
+	var seen int64
+	for _, block := range processor.recent {
+		if block.Height <= snapshotHeight || block.Height > height {
+			continue
+		}
+		if _, touched := block.BalanceTouches[id]; touched {
+			return false
+		}
+		seen++
+	}
+	return seen == height-snapshotHeight
+}
+
+func shadowBalanceResult(main model.BalancePool, paired bool, shadow shadowBalance) string {
+	if !paired {
+		return "unpaired"
+	}
+	if main.Curve == shadow.Record.Curve &&
+		slices.Equal(main.Tokens, shadow.Record.Tokens) &&
+		slices.Equal(main.Balances, shadow.Record.Balances) &&
+		main.Fee == shadow.Record.Fee {
+		return "match"
+	}
+	return "differ"
 }
 
 func (processor *Processor) tickNets(id string) map[int32]string {

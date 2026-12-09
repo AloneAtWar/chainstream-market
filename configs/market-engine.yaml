@@ -93,6 +93,9 @@ market:
     replay_window: 64
     background_workers: 2
     sync_timeout: 2s
+    max_snapshot_age: 0
+    max_ladder_age: 0
+    ladder_interval_blocks: 0
   max_hops: 3
   intervals: [1m, 5m, 15m, 1h, 4h, 24h]
   # Deepest reorg that can be undone: undo history is pruned through

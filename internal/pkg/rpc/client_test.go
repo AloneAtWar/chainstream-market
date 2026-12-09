@@ -323,3 +323,92 @@ func TestTronLatestRetriesExecutionHeightMismatch(t *testing.T) {
 		t.Fatalf("balances = %+v, want execution at %d %s", balances, head.Number, head.Hash)
 	}
 }
+
+func TestReadTronConsistentRejectsHeadDriftAndMismatchedRoundHeight(t *testing.T) {
+	headA := evmsdk.BlockHead{Number: 100, Hash: common.HexToHash(blockA)}
+	headB := evmsdk.BlockHead{Number: 101, Hash: common.HexToHash(blockB)}
+
+	// Head drifts between before and after on all 3 attempts.
+	drift := &tronHeadRead{
+		heads: []evmsdk.BlockHead{
+			headA, headB,
+			headB, headA,
+			headA, headB,
+		},
+	}
+	client := &Client{sdk: drift, tron: true}
+	_, err := client.ReadTronConsistent(context.Background(), func(caller evmsdk.ContractCaller, _ Block) error {
+		for range 4 {
+			if _, callErr := caller.CallContract(context.Background(), []evmsdk.RPCCallReq{{Address: token}}); callErr != nil {
+				return callErr
+			}
+		}
+		return nil
+	})
+	if !errors.Is(err, evmsdk.ErrStateReadUnstable) {
+		t.Fatalf("ReadTronConsistent drift error = %v, want ErrStateReadUnstable", err)
+	}
+	if drift.calls != 12 {
+		t.Fatalf("drift round calls = %d, want 12 (3 attempts x 4 rounds)", drift.calls)
+	}
+
+	// Round 2 reports mismatched execution height -> immediately rejected, succeeds on retry.
+	mismatch := &tronHeadRead{
+		heads:            []evmsdk.BlockHead{headA, headA, headA},
+		executionHeights: []int64{100, 101, 100, 100, 100, 100},
+	}
+	client = &Client{sdk: mismatch, tron: true}
+	gotHead, err := client.ReadTronConsistent(context.Background(), func(caller evmsdk.ContractCaller, _ Block) error {
+		for range 4 {
+			if _, callErr := caller.CallContract(context.Background(), []evmsdk.RPCCallReq{{Address: token}}); callErr != nil {
+				return callErr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTronConsistent retry error = %v", err)
+	}
+	if gotHead.Height != 100 || gotHead.Hash != headA.Hash.Hex() {
+		t.Fatalf("gotHead = %+v, want height 100 %s", gotHead, headA.Hash.Hex())
+	}
+	if mismatch.calls != 6 {
+		t.Fatalf("mismatch calls = %d, want 6 (2 rounds on failed attempt and 4 on accepted attempt)", mismatch.calls)
+	}
+
+	// Every attempt executes at a different height and must be rejected.
+	unstable := &tronHeadRead{
+		heads:            []evmsdk.BlockHead{headA, headA, headA, headA, headA, headA},
+		executionHeights: []int64{101, 101, 101},
+	}
+	client = &Client{sdk: unstable, tron: true}
+	_, err = client.ReadTronConsistent(context.Background(), func(caller evmsdk.ContractCaller, _ Block) error {
+		_, callErr := caller.CallContract(context.Background(), []evmsdk.RPCCallReq{{Address: token}})
+		return callErr
+	})
+	if !errors.Is(err, evmsdk.ErrStateReadUnstable) {
+		t.Fatalf("all mismatched execution heights error = %v, want ErrStateReadUnstable", err)
+	}
+}
+
+func TestTronBase58HexRoundTrip(t *testing.T) {
+	const usdtBase58 = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+	hexAddr, err := TronHexAddress(usdtBase58)
+	if err != nil {
+		t.Fatalf("TronHexAddress() error = %v", err)
+	}
+	if got := TronBase58Address(hexAddr); got != usdtBase58 {
+		t.Fatalf("TronBase58Address() = %q, want %q", got, usdtBase58)
+	}
+	evmHex := ToEVMHexAddress(true, usdtBase58)
+	if got := FromEVMHexAddress(true, evmHex); got != usdtBase58 {
+		t.Fatalf("FromEVMHexAddress(true, %q) = %q, want %q", evmHex, got, usdtBase58)
+	}
+	const bytes32ID = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+	if got := FromEVMHexAddress(true, bytes32ID); got != bytes32ID {
+		t.Fatalf("32-byte pool ID mutated: %q != %q", got, bytes32ID)
+	}
+	if got := FromEVMHexAddress(true, "0xEEEEeeeeEEEEeeeeEEEEeeeeEEEEeeeeEEEEeeee"); got != "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" {
+		t.Fatalf("native sentinel mutated: %q", got)
+	}
+}

@@ -185,6 +185,7 @@ type Processor struct {
 	pendingFuture    map[int64][]SeedRead
 	recent           []canonicalBlock
 	shadow           map[string]shadowTable
+	shadowBalances   map[string]shadowBalance
 	shadowPending    map[string]pendingRead
 	inFlight         map[string]uint64
 	flightCancels    map[string]context.CancelFunc
@@ -275,6 +276,7 @@ func NewProcessor(options Options) (*Processor, error) {
 		publishLoss:       make(map[string]struct{}),
 		pendingFuture:     make(map[int64][]SeedRead),
 		shadow:            make(map[string]shadowTable),
+		shadowBalances:    make(map[string]shadowBalance),
 		shadowPending:     make(map[string]pendingRead),
 		inFlight:          make(map[string]uint64),
 		flightCancels:     make(map[string]context.CancelFunc),
@@ -330,7 +332,8 @@ func (processor *Processor) Apply(ctx context.Context, block *streamv1.BlockEven
 	past := processor.pastPrices(output.ChainID, ready, series, learned)
 	tables := make(map[string]struct{})
 	processor.rememberBlock(block)
-	processor.openHeight(height, block.GetBlockHash(), tables)
+	processor.recordPoolFacts(height, block)
+	processor.openHeight(height, block.GetBlockHash(), tables, touched)
 	processor.applySnapshots(height, block, tables)
 	processor.wakeCLAMM(learned, tables)
 	processor.seedPools(height, ready, touched)
@@ -339,13 +342,14 @@ func (processor *Processor) Apply(ctx context.Context, block *streamv1.BlockEven
 		processor.checkSwap(height, trade, tables)
 		processor.observe(height, trade, touched)
 	}
-	if err := processor.seedOutstanding(ctx, height, block.GetBlockHash(), block, tables); err != nil {
+	if err := processor.seedOutstanding(ctx, height, block.GetBlockHash(), block, tables, touched); err != nil {
 		return model.BlockOutput{}, err
 	}
 	migrated := processor.applyLaunchpad(height, block, touched)
 	processor.settleTables(height, tables, touched)
 	processor.applyBalances(height, block, touched)
 	processor.collectInvalidations(height, touched)
+	processor.expirePrices(height, touched)
 	output.Prices = past.prices
 	output.Prices = append(output.Prices, processor.reprice(height, output, touched)...)
 	processor.finishShadow(block)

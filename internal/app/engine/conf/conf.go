@@ -43,7 +43,7 @@ const (
 const (
 	// LiquidityOff 继续使用上游 tick 快照。
 	LiquidityOff = "off"
-	// LiquidityShadow 在进程内读取 Uniswap V3 并与上游快照比对，不写新状态。
+	// LiquidityShadow 在进程内读取支持的池子并与上游快照比对，不写新状态。
 	LiquidityShadow = "shadow"
 	// LiquidityActive 从切流区间起用内置读取替换上游快照。
 	LiquidityActive = "active"
@@ -222,6 +222,9 @@ func (liquidity *Liquidity) validate(stateDriver string) error {
 	if liquidity.GetSyncCallBudget() < 0 || liquidity.GetReplayWindow() < 0 || liquidity.GetBackgroundWorkers() < 0 {
 		return errors.New("conf: liquidity budget, window and workers must not be negative")
 	}
+	if liquidity.GetMaxSnapshotAge() < 0 || liquidity.GetMaxLadderAge() < 0 {
+		return errors.New("conf: liquidity.max_snapshot_age and max_ladder_age must not be negative")
+	}
 	if liquidity.GetSyncTimeout().AsDuration() < 0 {
 		return errors.New("conf: liquidity.sync_timeout must not be negative")
 	}
@@ -260,11 +263,29 @@ func validateLiquidityMode(mode string, cutover int64, spans []*ActiveRange, sta
 		return fmt.Errorf("conf: %s active needs cutover_height or active_ranges", what)
 	}
 	for _, span := range spans {
+		if span == nil {
+			return fmt.Errorf("conf: %s has an empty active range", what)
+		}
+		span.Protocol = strings.ToLower(strings.TrimSpace(span.Protocol))
+		if span.Protocol != "" && !supportedLiquidityProtocol(span.Protocol) {
+			return fmt.Errorf("conf: %s range protocol %q is unsupported", what, span.Protocol)
+		}
 		if span.GetFromHeight() < 0 || (span.GetToHeight() != 0 && span.GetToHeight() <= span.GetFromHeight()) {
 			return fmt.Errorf("conf: %s range %s [%d, %d) is empty", what, span.GetProtocol(), span.GetFromHeight(), span.GetToHeight())
 		}
 	}
 	return nil
+}
+
+func supportedLiquidityProtocol(protocol string) bool {
+	switch protocol {
+	case "uniswap_v3", "pancakeswap_v3", "uniswap_v4", "pancakeswap_v4",
+		"curve", "curve_stableswap_ng", "curve_twocrypto_ng", "curve_tricrypto_ng",
+		"balancer_v2", "balancer_v3":
+		return true
+	default:
+		return false
+	}
 }
 
 func (market *Market) validate() error {

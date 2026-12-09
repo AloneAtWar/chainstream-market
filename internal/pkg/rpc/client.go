@@ -62,11 +62,12 @@ type Options struct {
 }
 
 type Client struct {
-	chain  string
-	sdk    evmsdk.ContractCaller
-	native string
-	exact  bool
-	tron   bool
+	chain   string
+	chainID uint64
+	sdk     evmsdk.ContractCaller
+	native  string
+	exact   bool
+	tron    bool
 }
 
 var tokenABI = erc20.NewToken()
@@ -104,7 +105,7 @@ func New(options Options) (*Client, error) {
 	if tron && options.Exact {
 		return nil, errors.New("rpc: TRON nodes only serve the latest block, exact balance reads are unsupported")
 	}
-	return &Client{chain: options.Chain, sdk: sdk, native: native, exact: options.Exact, tron: tron}, nil
+	return &Client{chain: options.Chain, chainID: options.ChainID, sdk: sdk, native: native, exact: options.Exact, tron: tron}, nil
 }
 
 // NativeBalances reports whether BalancesAt can read native balances.
@@ -241,6 +242,82 @@ func (client *Client) LatestHead(ctx context.Context) (Block, error) {
 // sends the same EIP-1898 block hash.
 // Caller 返回 SDK 调用器。播种器在外面套一层，让同一次读取的每一轮都带上同一个区块哈希。
 func (client *Client) Caller() evmsdk.ContractCaller { return client.sdk }
+
+// IsTron reports whether the client talks to a TRON node.
+// IsTron 返回当前客户端是否连接 TRON 节点。
+func (client *Client) IsTron() bool { return client.tron }
+
+// ChainType returns the configured OMB chain dialect.
+// ChainType 返回配置的链类型。
+func (client *Client) ChainType() evm.ChainType { return evm.ChainType(client.chainID) }
+
+// ReadTronConsistent runs a multi-round TRON read against latest and accepts it
+// only when every round's execution height matches the initial head and the
+// head's height and hash are unchanged after all rounds complete.
+//
+// ReadTronConsistent 对 TRON 多轮读取做整次一致性校验：每一轮的执行高度必须等于
+// 初始链头高度，且全部轮次完成后链头高度与哈希仍与初始一致（before == after）；
+// 最多重试 3 次，仍不稳定则返回 ErrStateReadUnstable。
+func (client *Client) ReadTronConsistent(ctx context.Context, fn func(caller evmsdk.ContractCaller, head Block) error) (Block, error) {
+	if client == nil || client.sdk == nil {
+		return Block{}, errors.New("rpc: client is not configured")
+	}
+	var unstable error
+	for range latestReadAttempts {
+		before, err := client.LatestHead(ctx)
+		if err != nil {
+			return Block{}, err
+		}
+		roundCaller := tronRoundCaller{inner: client.sdk, expected: before}
+		if fnErr := fn(roundCaller, before); fnErr != nil {
+			if errors.Is(fnErr, evmsdk.ErrStateReadUnstable) {
+				unstable = fnErr
+				continue
+			}
+			return Block{}, fnErr
+		}
+		after, err := client.LatestHead(ctx)
+		if err != nil {
+			return Block{}, err
+		}
+		if before != after {
+			unstable = fmt.Errorf("%w: latest changed from %d %s to %d %s",
+				evmsdk.ErrStateReadUnstable, before.Height, before.Hash, after.Height, after.Hash)
+			continue
+		}
+		return before, nil
+	}
+	return Block{}, unstable
+}
+
+type tronRoundCaller struct {
+	inner    evmsdk.ContractCaller
+	expected Block
+}
+
+func (caller tronRoundCaller) CallContract(ctx context.Context, requests []evmsdk.RPCCallReq) ([]evmsdk.RPCCallResp, error) {
+	pinned := make([]evmsdk.RPCCallReq, len(requests))
+	copy(pinned, requests)
+	for index := range pinned {
+		pinned[index].BlockHeight = evmsdk.LatestBlockNumber
+		pinned[index].BlockHash = ""
+		pinned[index].Read = evmsdk.StateRead{}
+	}
+	responses, err := caller.inner.CallContract(ctx, pinned)
+	if err != nil {
+		return nil, err
+	}
+	for index, response := range responses {
+		if response.Execution != nil && response.Execution.BlockNumber != nil && response.Execution.BlockNumber.IsInt64() {
+			height := response.Execution.BlockNumber.Int64()
+			if height >= 0 && height != caller.expected.Height {
+				return nil, fmt.Errorf("%w: call %d executed at %d, head was %d %s",
+					evmsdk.ErrStateReadUnstable, index, height, caller.expected.Height, caller.expected.Hash)
+			}
+		}
+	}
+	return responses, nil
+}
 
 func (client *Client) latestHead(ctx context.Context, block Block) (evmsdk.BlockHead, error) {
 	reader, ok := client.sdk.(evmsdk.BlockHeadReader)

@@ -123,8 +123,8 @@ func (processor *Processor) applySnapshots(height int64, block *streamv1.BlockEv
 		if _, err := processor.book(id); err != nil {
 			processor.markStale(height, id, record, err.Error())
 		}
-		if processor.liquidity.Mode == LiquidityShadow && snapshot.GetProtocol() == protocolUniswapV3 {
-			processor.enqueueRead(height, id, protocolUniswapV3, "shadow")
+		if processor.liquidity.Mode == LiquidityShadow && isCLAMMProtocol(normalize(snapshot.GetProtocol())) {
+			processor.enqueueRead(height, id, normalize(snapshot.GetProtocol()), "shadow")
 		}
 		changed[id] = struct{}{}
 	}

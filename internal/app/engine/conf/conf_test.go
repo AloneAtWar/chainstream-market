@@ -86,6 +86,32 @@ func TestParseRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestActiveRangeProtocols(t *testing.T) {
+	raw := `
+kafka: {brokers: [b]}
+state: {driver: postgres, postgres: {dsn: postgres://x}}
+market:
+  liquidity:
+    mode: active
+    active_ranges: [{protocol: " Curve ", from_height: 1}]
+    chains: [{chain: eth, active_ranges: [{protocol: " BALANCER_V3 ", from_height: 2}]}]
+chains: [{name: eth, chain_id: 1, topic: a}]
+`
+	bootstrap, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	liquidity := bootstrap.GetMarket().GetLiquidity()
+	if liquidity.GetActiveRanges()[0].GetProtocol() != "curve" ||
+		liquidity.GetChains()[0].GetActiveRanges()[0].GetProtocol() != "balancer_v3" {
+		t.Fatalf("protocols were not normalized: %v", liquidity)
+	}
+	_, err = Parse([]byte(strings.Replace(raw, "BALANCER_V3", "balancer_v33", 1)))
+	if err == nil || !strings.Contains(err.Error(), "balancer_v33") {
+		t.Fatalf("invalid protocol error = %v", err)
+	}
+}
+
 func TestParseLive(t *testing.T) {
 	bootstrap, err := Parse([]byte(`
 kafka:

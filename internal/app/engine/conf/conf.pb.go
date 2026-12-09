@@ -292,7 +292,7 @@ type Market struct {
 	// whose quote raised starts near zero; 0 lets every curve trade price its
 	// token and join its candles.
 	CurveMinLiquidityUsd float64 `protobuf:"fixed64,14,opt,name=curve_min_liquidity_usd,json=curveMinLiquidityUsd,proto3" json:"curve_min_liquidity_usd,omitempty"`
-	// liquidity moves Uniswap V3 tick seeding into market-engine.
+	// liquidity moves CLAMM and balance-pool reads into market-engine.
 	// off keeps upstream snapshots. shadow compares an in-process read and
 	// writes no new state. active replaces upstream snapshots inside
 	// active_ranges, or from cutover_height when no range is set.
@@ -436,7 +436,7 @@ func (x *Market) GetLiquidity() *Liquidity {
 	return nil
 }
 
-// Liquidity configures built-in CLAMM seeding. active requires
+// Liquidity configures built-in CLAMM and balance-pool seeding. active requires
 // state.driver postgres so a restart keeps pending reads.
 type Liquidity struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -458,9 +458,18 @@ type Liquidity struct {
 	// so one chain can be the shadow or active pilot.
 	Chains []*ChainLiquidity `protobuf:"bytes,7,rep,name=chains,proto3" json:"chains,omitempty"`
 	// sync_timeout bounds the synchronous seed calls of one block. 0 means 2s.
-	SyncTimeout   *durationpb.Duration `protobuf:"bytes,8,opt,name=sync_timeout,json=syncTimeout,proto3" json:"sync_timeout,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	SyncTimeout *durationpb.Duration `protobuf:"bytes,8,opt,name=sync_timeout,json=syncTimeout,proto3" json:"sync_timeout,omitempty"`
+	// max_snapshot_age is the maximum block age of a BalancePool snapshot
+	// before its quotes expire. 0 disables snapshot expiry.
+	MaxSnapshotAge int64 `protobuf:"varint,9,opt,name=max_snapshot_age,json=maxSnapshotAge,proto3" json:"max_snapshot_age,omitempty"`
+	// max_ladder_age is the maximum block age of a Curve crypto quote ladder
+	// before its quotes expire. 0 disables ladder expiry.
+	MaxLadderAge int64 `protobuf:"varint,10,opt,name=max_ladder_age,json=maxLadderAge,proto3" json:"max_ladder_age,omitempty"`
+	// ladder_interval_blocks is the minimum blocks between Curve crypto
+	// quote-ladder reads. 0 means 10; negative disables ladder reads.
+	LadderIntervalBlocks int64 `protobuf:"varint,11,opt,name=ladder_interval_blocks,json=ladderIntervalBlocks,proto3" json:"ladder_interval_blocks,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *Liquidity) Reset() {
@@ -547,6 +556,27 @@ func (x *Liquidity) GetSyncTimeout() *durationpb.Duration {
 		return x.SyncTimeout
 	}
 	return nil
+}
+
+func (x *Liquidity) GetMaxSnapshotAge() int64 {
+	if x != nil {
+		return x.MaxSnapshotAge
+	}
+	return 0
+}
+
+func (x *Liquidity) GetMaxLadderAge() int64 {
+	if x != nil {
+		return x.MaxLadderAge
+	}
+	return 0
+}
+
+func (x *Liquidity) GetLadderIntervalBlocks() int64 {
+	if x != nil {
+		return x.LadderIntervalBlocks
+	}
+	return 0
 }
 
 // ChainLiquidity is one chain's seeding mode. Empty fields inherit the outer
@@ -772,7 +802,7 @@ const file_app_engine_conf_conf_proto_rawDesc = "" +
 	"depthBands\x121\n" +
 	"\x15dynamic_fee_depth_bps\x18\r \x01(\rR\x12dynamicFeeDepthBps\x125\n" +
 	"\x17curve_min_liquidity_usd\x18\x0e \x01(\x01R\x14curveMinLiquidityUsd\x128\n" +
-	"\tliquidity\x18\x0f \x01(\v2\x1a.app.engine.conf.LiquidityR\tliquidity\"\xfe\x02\n" +
+	"\tliquidity\x18\x0f \x01(\v2\x1a.app.engine.conf.LiquidityR\tliquidity\"\x84\x04\n" +
 	"\tLiquidity\x12\x12\n" +
 	"\x04mode\x18\x01 \x01(\tR\x04mode\x12%\n" +
 	"\x0ecutover_height\x18\x02 \x01(\x03R\rcutoverHeight\x12A\n" +
@@ -781,7 +811,11 @@ const file_app_engine_conf_conf_proto_rawDesc = "" +
 	"\rreplay_window\x18\x05 \x01(\x05R\freplayWindow\x12-\n" +
 	"\x12background_workers\x18\x06 \x01(\x05R\x11backgroundWorkers\x127\n" +
 	"\x06chains\x18\a \x03(\v2\x1f.app.engine.conf.ChainLiquidityR\x06chains\x12<\n" +
-	"\fsync_timeout\x18\b \x01(\v2\x19.google.protobuf.DurationR\vsyncTimeout\"\xa4\x01\n" +
+	"\fsync_timeout\x18\b \x01(\v2\x19.google.protobuf.DurationR\vsyncTimeout\x12(\n" +
+	"\x10max_snapshot_age\x18\t \x01(\x03R\x0emaxSnapshotAge\x12$\n" +
+	"\x0emax_ladder_age\x18\n" +
+	" \x01(\x03R\fmaxLadderAge\x124\n" +
+	"\x16ladder_interval_blocks\x18\v \x01(\x03R\x14ladderIntervalBlocks\"\xa4\x01\n" +
 	"\x0eChainLiquidity\x12\x14\n" +
 	"\x05chain\x18\x01 \x01(\tR\x05chain\x12\x12\n" +
 	"\x04mode\x18\x02 \x01(\tR\x04mode\x12%\n" +

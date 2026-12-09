@@ -103,8 +103,19 @@ type CLAMMPool struct {
 // PoolMeta is static pool metadata kept under StateKindPoolMeta.
 // PoolMeta 是保存在 StateKindPoolMeta 下的池子静态元数据。
 type PoolMeta struct {
-	Protocol string   `json:"protocol,omitempty"`
-	Tokens   []string `json:"tokens,omitempty"`
+	Protocol       string   `json:"protocol,omitempty"`
+	PoolAddress    string   `json:"pool_address,omitempty"`
+	Tokens         []string `json:"tokens,omitempty"`
+	Decimals       []uint32 `json:"decimals,omitempty"`
+	Curve          string   `json:"curve,omitempty"`
+	Vault          string   `json:"vault,omitempty"`
+	PoolType       string   `json:"pool_type,omitempty"`
+	Metapool       bool     `json:"metapool,omitempty"`
+	BasePool       string   `json:"base_pool,omitempty"`
+	BaseTokens     []string `json:"base_tokens,omitempty"`
+	Metadata       []byte   `json:"metadata,omitempty"`
+	SnapshotHeight int64    `json:"snapshot_height,omitempty"`
+	SnapshotHash   string   `json:"snapshot_hash,omitempty"`
 }
 
 // Usable reports whether the pool's table gives its token amounts.
