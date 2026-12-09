@@ -90,6 +90,7 @@ func newKafka(options KafkaOptions, start kgo.Offset) (*Kafka, error) {
 		// Never silently jump: a checkpoint outside the retained range must
 		// fail rather than skip or replay blocks.
 		kgo.ConsumeResetOffset(kgo.NoResetOffset()),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 		kgo.FetchMaxBytes(options.FetchMaxBytes),
 		kgo.FetchMaxPartitionBytes(options.FetchMaxBytes),
 		kgo.BrokerMaxReadBytes(options.FetchMaxBytes + 1<<20),

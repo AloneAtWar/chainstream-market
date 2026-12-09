@@ -46,7 +46,7 @@
 
 | 组件 | 存储引擎 | 状态/Undo 表 | 回滚机制（`Revert(R)`） | 崩溃恢复幂等机制 | 历史裁剪边界 |
 | --- | --- | --- | --- | --- | --- |
-| **`market-engine`** | ClickHouse + PostgreSQL（可选 memory） | PG `engine_state`、`engine_state_undo` | 内存 journal 逐块逆序恢复；PG 用 `block_height > R` 最早旧值恢复或删键；CH 按 `block_height > R` 删 `blocks`、按 `revision_height > R` 删 `trades`/`token_prices`、按 `update_height > R` 删 `candles`；发 live `revert` + `candle_reset` | CH 输出在 PG 检查点提交前写入；重启重放未提交块时先删同高度旧输出再重写 | `max(finalized, H - market.history_depth)`（默认 256） |
+| **`market-engine`** | ClickHouse + PostgreSQL（可选 memory） | PG `engine_state`、`engine_state_undo` | 内存 journal 逐块逆序恢复；PG 用 `block_height > R` 最早旧值恢复或删键；CH 按 `block_height > R` 删 `blocks`、按 `revision_height > R` 删 `trades`/`token_prices`、按 `update_height > R` 删 `candles`；发 live `revert` + `candle_reset` | CH 输出在 PG 检查点提交前写入；`Restore` 按 PG checkpoint 清理 ClickHouse 超前残留，覆盖还未写入 `blocks` 的部分输出 | `max(finalized, H - market.history_depth)`（默认 256） |
 | **`ch-loader`** | ClickHouse | 无 Undo 表（原始事实天然可按高度切齐） | 丢弃内存 `pending` 中 $> R$ 的块；CH 五张事实表执行 `DELETE WHERE chain_id = ? AND block_height > R`，追加新检查点 | 先写五张事实表，最后写 `raw_checkpoints`；重启后首块先删 `>= 当前高度` 残留数据再插入 | 无深度限制（支持任意深度回滚） |
 | **`holder-indexer`** | PostgreSQL | PG `holder_undo` | 同事务内：① 删 `block_height > R AND created = true` 的新建行；② 减去 `sum(delta)` 并恢复最早 `prev_verified` / `prev_as_of` / `prev_as_of_hash`；③ 同步回退 `holder_counts`；④ 将 `as_of_height > R` 标为 `-1` | 余额、人数、Undo、Checkpoint 在同一个 PG 事务内原子提交 | `max(finalized, H - holders.history_depth)`（默认 256） |
 | **`market-registry`** | PostgreSQL | PG `registry_undo` | 同事务内：取 `block_height > R` 中每个 `(kind, key)` 最早的 `prev` JSONB；`prev IS NULL` 则删行，否则写回旧行镜像，再删已消费 Undo | `registry_tokens`、`registry_pools`、Undo、Checkpoint 在同一 PG 事务原子提交 | `max(finalized, H - registry.history_depth)`（默认 256） |
@@ -118,3 +118,15 @@ $$\text{pruned\_through}' = \max\left(\text{pruned\_through},\; F,\; H - \text{h
 - **配置对齐原则**：所有组件的 `history_depth`（默认均为 `256`）必须满足：
   $$\text{history\_depth} \ge \text{chainstream-evm 的 } \texttt{scanner.cache\_size}$$
   并且 ClickHouse 的 `candle_compact_days`（折叠旧 K 线多版本的天数，默认至少数天）也必须远大于最大可能重组的时间跨度。
+
+## 5. 配对备份恢复与重组演练
+
+上游停发快照后，普通 RPC 全节点无法补回历史读点，单用 Kafka 从空 PG 回放可能生成缺失流动性的历史行情。备份和恢复以每条链的 PG 检查点为准。
+
+1. 在同一个一致性边界保存 PostgreSQL 的 `engine_checkpoints`、`engine_state` 和 `engine_state_undo`。记录 `chain_id`、Kafka offset、区块高度、哈希及 `pruned_through`，保留所需回滚窗口的 undo。
+2. 保存配对的 ClickHouse 输出和水位。确认备份包含检查点高度及以下已提交的 `blocks`、`trades`、`token_prices` 和 `candles`。记录备份时的链 Topic、`mode` 和各协议 `active_ranges` 配置版本。
+3. 恢复两套存储及配置，核对 Kafka 仍支持从 `checkpoint.Offset + 1` 读取。engine 启动时执行 `output.Rewind(checkpoint.Height)`，移除超前的块或输出修订，保留该水位及以下的已提交历史。有 ClickHouse 输出但缺失 PG 检查点时，启动守卫会停止消费，需要找回配对备份。全新链会先持久化 `offset = -1` 的起始检查点。
+4. 演练从 `(offset: 5, height: 105)` 启动，应从 offset `6` 读取。让第一条是 `Revert(103)`，且 `pruned_through <= 103`。确认状态、undo 和 ClickHouse 一起回到 103，再应用 `104B` 与 `105B`，检查池、tick、余额、报价和输出行属于新分支，每个版本只保留一行。
+5. 核对重组后的报价。旧代次的流动性 RPC 结果作废。恢复或回滚若隔离了池状态，`/liquidity` 立即反映结果，`pending_price_invalidations` 在下一个真实块发布并清空。`/price` 和 Rankings 对选中的最新版本检查 `ExpiresAfter` 与失效标记，撤销失效行后可重新选用仍有效的旧价。
+
+跨过 Step 1 兼容基线回退代码时，使用同一切流前水位的 PG 与 ClickHouse 备份。备份对应的 Kafka offset 还需符合环境的保留和消息大小约定。[兼容基线与 Kafka 运维约定](operations.md#53-流动性切流与联合回退)

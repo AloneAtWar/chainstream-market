@@ -36,7 +36,8 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-      # chainstream-evm publishes blocks up to max_message_bytes.
+      # Keep the broker limit large enough for chainstream-evm snapshots.
+      # Lower the producer's max_message_bytes once Phase B removes tick and balance snapshots.
       KAFKA_MESSAGE_MAX_BYTES: 104857600
       KAFKA_REPLICA_FETCH_MAX_BYTES: 104857600
       KAFKA_SOCKET_REQUEST_MAX_BYTES: 209715200
@@ -48,8 +49,10 @@ services:
       timeout: 10s
       retries: 30
 
-  # Creates the chain and live topics: one partition each, kept forever,
-  # since the consumers resume from offsets they committed.
+  # Creates the chain and live topics with one partition each. retention.ms=-1
+  # keeps large pre-cutover snapshots even if new messages fit a lower limit.
+  # Lower consumer fetch_max_bytes only after defining each environment's
+  # earliest supported replay offset or finite retention/truncation policy.
   kafka-init:
     image: apache/kafka:4.1.1
     depends_on: {kafka: {condition: service_healthy}}

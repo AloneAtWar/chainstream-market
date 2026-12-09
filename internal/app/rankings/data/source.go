@@ -100,6 +100,8 @@ func (source *rankingSource) LatestQuotes(ctx context.Context, chainID uint64, s
 	if !since.IsZero() {
 		// block_time misses a revision of an older price written later.
 		// revision_height after the last block before the window catches it.
+		// Limit expiry candidates before ranking their full history, including
+		// a later row that clears an earlier expiry.
 		filter = ` AND (token IN (
 			SELECT token FROM token_prices
 			WHERE chain_id = ? AND (
@@ -113,14 +115,20 @@ func (source *rankingSource) LatestQuotes(ctx context.Context, chainID uint64, s
 						SELECT token, argMax(expires_after, (block_height, revision_height)) AS latest_expires
 						FROM token_prices
 						WHERE chain_id = ? AND token IN (
-							SELECT token FROM token_prices WHERE chain_id = ? AND expires_after > 0
+							SELECT token FROM token_prices
+							WHERE chain_id = ? AND expires_after > 0 AND expires_after < ?
+								AND expires_after >= (SELECT coalesce(max(block_height), 0) FROM blocks WHERE chain_id = ? AND block_time < ?)
 						)
 						GROUP BY token
 						HAVING latest_expires > 0 AND latest_expires < ?
 							AND latest_expires >= (SELECT coalesce(max(block_height), 0) FROM blocks WHERE chain_id = ? AND block_time < ?)
 					)
 				)`
-		args = append(args, chainID, since, chainID, since, chainID, chainID, head, chainID, since)
+		args = append(args,
+			chainID, since, chainID, since,
+			chainID, chainID, head, chainID, since,
+			head, chainID, since,
+		)
 		if len(tokens) > 0 {
 			filter += ` OR token IN ?`
 			args = append(args, tokens)

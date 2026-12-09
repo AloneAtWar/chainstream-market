@@ -62,6 +62,85 @@ func TestKafkaFetchesFromStartOffset(t *testing.T) {
 	}
 }
 
+func TestKafkaFetchesCommittedAndNonTransactionalRecords(t *testing.T) {
+	const topic = "chainstream-eth"
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
+	if err != nil {
+		t.Fatalf("NewCluster() error = %v", err)
+	}
+	defer cluster.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	producer, err := kgo.NewClient(
+		kgo.SeedBrokers(cluster.ListenAddrs()...),
+		kgo.RecordPartitioner(kgo.ManualPartitioner()),
+		kgo.TransactionalID("chainstream-test"),
+	)
+	if err != nil {
+		t.Fatalf("transactional producer error = %v", err)
+	}
+	defer producer.Close()
+	produce := func(client *kgo.Client, value string) Message {
+		t.Helper()
+		record := &kgo.Record{Topic: topic, Partition: Partition, Value: []byte(value)}
+		if produceErr := client.ProduceSync(ctx, record).FirstErr(); produceErr != nil {
+			t.Fatalf("ProduceSync(%q) error = %v", value, produceErr)
+		}
+		return Message{Offset: record.Offset, Value: record.Value}
+	}
+	transact := func(value string, end kgo.TransactionEndTry) Message {
+		t.Helper()
+		if beginErr := producer.BeginTransaction(); beginErr != nil {
+			t.Fatalf("BeginTransaction(%q) error = %v", value, beginErr)
+		}
+		message := produce(producer, value)
+		if endErr := producer.EndTransaction(ctx, end); endErr != nil {
+			t.Fatalf("EndTransaction(%q) error = %v", value, endErr)
+		}
+		return message
+	}
+	first := transact("first committed", kgo.TryCommit)
+	transact("aborted", kgo.TryAbort)
+	second := transact("second committed", kgo.TryCommit)
+	plain, err := kgo.NewClient(
+		kgo.SeedBrokers(cluster.ListenAddrs()...),
+		kgo.RecordPartitioner(kgo.ManualPartitioner()),
+	)
+	if err != nil {
+		t.Fatalf("non-transactional producer error = %v", err)
+	}
+	defer plain.Close()
+	last := produce(plain, "non-transactional")
+
+	source, err := NewKafka(KafkaOptions{
+		Brokers: cluster.ListenAddrs(), Topic: topic,
+		FetchMaxBytes: 1 << 20, FetchMaxWait: 100 * time.Millisecond,
+	}, first.Offset)
+	if err != nil {
+		t.Fatalf("NewKafka() error = %v", err)
+	}
+	defer source.Close()
+
+	want := []Message{first, second, last}
+	var got []Message
+	for len(got) < len(want) {
+		messages, err := source.Fetch(ctx)
+		if err != nil {
+			t.Fatalf("Fetch() error = %v after %v", err, got)
+		}
+		got = append(got, messages...)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("Fetch() returned %d records, want %d", len(got), len(want))
+	}
+	for i, message := range got {
+		if message.Offset != want[i].Offset || string(message.Value) != string(want[i].Value) {
+			t.Fatalf("record %d = %d/%q, want %d/%q", i, message.Offset, message.Value, want[i].Offset, want[i].Value)
+		}
+	}
+}
+
 func TestNewKafkaValidatesOptions(t *testing.T) {
 	valid := KafkaOptions{Brokers: []string{"b"}, Topic: "t", FetchMaxBytes: 1, FetchMaxWait: time.Millisecond}
 	tests := map[string]struct {

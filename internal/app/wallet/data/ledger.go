@@ -107,7 +107,7 @@ func (repo *walletRepo) deleteTrades(ctx context.Context, chainID uint64, height
 			int64(chainID), row.Earliest.UTC().Truncate(24*time.Hour), height).Error; err != nil {
 			return err
 		}
-		if err := db.Where(query, args...).Delete(&chdb.WalletTradeRow{}).Error; err != nil {
+		if err := db.Exec("DELETE FROM wallet_trades WHERE "+query, args...).Error; err != nil {
 			return err
 		}
 	}

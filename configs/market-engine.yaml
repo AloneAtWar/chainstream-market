@@ -68,6 +68,8 @@ storage:
 # postgres: each record's state changes are committed with its checkpoint, so
 #   a restart resumes at the next record.
 state:
+  # memory is for local quick starts. Production market.liquidity.mode: active
+  # requires state.driver: postgres, including when active is set per chain.
   driver: memory
   postgres:
     dsn: postgres://market:market@127.0.0.1:5432/market
@@ -82,10 +84,10 @@ market:
   # whose quote raised starts near zero; 0 lets every curve trade price its
   # token and join its candles. A migrated curve stops pricing.
   curve_min_liquidity_usd: 0
-  # Uniswap V3 tick seeding. off keeps upstream snapshots. shadow compares an
-  # in-process read with the end of the block and writes no new state. active
-  # replaces those snapshots from cutover_height and requires state.driver
-  # postgres plus the chain rpc_url. chains can override mode for one chain.
+  # Built-in CLAMM tick seeding and Curve/Balancer balance reads. off keeps
+  # upstream snapshots. shadow compares in-process reads with upstream data.
+  # active uses in-process reads inside active_ranges or from cutover_height
+  # and requires the chain rpc_url. chains can override mode and ranges.
   liquidity:
     mode: off
     cutover_height: 0

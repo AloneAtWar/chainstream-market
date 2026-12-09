@@ -1902,6 +1902,161 @@ func TestOffModeDrainsCommittedInvalidationsOnceWithoutNewState(t *testing.T) {
 	assertNoInvalidationState(t, reader)
 }
 
+func TestLiquidityRollbackAndSecondActiveRange(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemory()
+	const liquidity = "1000000000000000000"
+	sqrt := clSqrtAt(-269400)
+	ticks := map[int32]string{-270000: liquidity, -268800: "-" + liquidity}
+	seeder := &scriptSeeder{read: SeedRead{
+		PoolID: clPool, Protocol: protocolUniswapV3, Tokens: [2]string{meme, usdc}, Fee: 3000,
+		Height: 105, Hash: "0xhash", SqrtPriceX96: sqrt, Ticks: ticks, Calls: 4,
+	}}
+	config := LiquidityConfig{
+		Mode: LiquidityActive, Chain: "eth", Seeder: seeder,
+		Ranges: []HeightRange{
+			{Protocol: protocolUniswapV3, From: 100, To: 110},
+			{Protocol: protocolUniswapV3, From: 120},
+		},
+	}
+	restart := func(config LiquidityConfig, wantHeight int64) (*Processor, chainsync.Handler) {
+		t.Helper()
+		processor := newTestProcessor(t)
+		useLiquidity(t, processor, config)
+		handler, err := NewHandler(HandlerOptions{ChainID: handlerChainID, Processor: processor, Output: store, State: store})
+		if err != nil {
+			t.Fatalf("NewHandler() error = %v", err)
+		}
+		checkpoint, ok, err := handler.Restore(ctx, handlerChainID)
+		if err != nil || !ok || checkpoint.Height != wantHeight {
+			t.Fatalf("Restore() = %+v, %t, %v, want height %d", checkpoint, ok, err, wantHeight)
+		}
+		return processor, handler
+	}
+	commit := func(handler chainsync.Handler, block *streamv1.BlockEvent) {
+		t.Helper()
+		if err := handler.Apply(ctx, block); err != nil {
+			t.Fatalf("Apply(%d) error = %v", block.GetBlockHeight(), err)
+		}
+		checkpoint := chainsync.Checkpoint{
+			ChainID: handlerChainID, Offset: block.GetBlockHeight() - 105, Height: block.GetBlockHeight(), Hash: block.GetBlockHash(),
+		}
+		if err := handler.Commit(ctx, checkpoint); err != nil {
+			t.Fatalf("Commit(%d) error = %v", checkpoint.Height, err)
+		}
+	}
+	upstreamBlock := func(height int64) *streamv1.BlockEvent {
+		block := testBlock(height, 12*(height-105), clSwap(clPool, sqrt, liquidity, "-269400"))
+		balances := stableSnapshot("2000000000000", "2000000000000000000000000")
+		balances.SnapshotHeight = height
+		block.PoolBalances = []*streamv1.PoolBalanceSnapshot{balances}
+		block.BalancePoolsTouched = []*streamv1.TouchedPool{{PoolId: stablePool, Protocol: balances.GetProtocol()}}
+		return block
+	}
+	assertUpstream := func(processor *Processor, height int64) {
+		t.Helper()
+		record, ok := processor.clamm.get(clPool)
+		if !ok || !record.Usable() || record.SnapshotHash != "" || record.SnapshotHeight != height {
+			t.Fatalf("upstream CLAMM at %d = %+v, %t", height, record, ok)
+		}
+		pool, ok := processor.pools.get(clPool)
+		net, _ := processor.ticks.get(tickKey{clPool, -270000})
+		if !ok || !pool.HasPrice || !pool.HasReserves || !pool.HasDepth || net != liquidity {
+			t.Fatalf("upstream pool state at %d = %+v, tick net = %s", height, pool, net)
+		}
+		balance, ok := processor.balances.get(stablePool)
+		if !ok || balance.SnapshotHash != "" || balance.SnapshotHeight != height || balance.Balances[0] != "2000000000000" {
+			t.Fatalf("upstream Curve state at %d = %+v, %t", height, balance, ok)
+		}
+	}
+
+	processor, handler := restart(config, 0)
+	first := upstreamBlock(105)
+	first.Assets = []*streamv1.AssetFact{assetFact(usdx, recognized, 18)}
+	commit(handler, first)
+	if record, ok := processor.clamm.get(clPool); !ok || !record.Usable() || record.SnapshotHash != first.GetBlockHash() || seeder.calls != 1 {
+		t.Fatalf("active seed at 105 = %+v, %t, RPC calls = %d", record, ok, seeder.calls)
+	}
+	if quote, ok := processor.priceOf(usdx); !ok || quote.Pool != stablePool {
+		t.Fatalf("Curve price before cutover = %+v, %t", quote, ok)
+	}
+
+	// Roll Curve onto the built-in reader at the committed checkpoint.
+	config.Ranges = append(config.Ranges,
+		HeightRange{Protocol: protocolCurveStableSwapNG, From: 105, To: 110}, HeightRange{Protocol: protocolCurveStableSwapNG, From: 120},
+	)
+	restart(config, 105)
+	assertPendingInvalidation := func(want bool) {
+		t.Helper()
+		state, ok, err := store.LoadState(ctx, handlerChainID)
+		if err != nil || !ok {
+			t.Fatalf("LoadState() = %t, %v", ok, err)
+		}
+		for _, entry := range state.Entries {
+			if entry.Kind == model.StateKindPendingPriceInvalidations {
+				if !want || entry.Key != usdx {
+					t.Fatalf("unexpected committed invalidation at %d: %+v", state.Checkpoint.Height, entry)
+				}
+				return
+			}
+		}
+		if want {
+			t.Fatalf("cutover did not commit the Curve price invalidation at %d", state.Checkpoint.Height)
+		}
+	}
+	assertPendingInvalidation(true)
+
+	rollback := config
+	rollback.Mode = LiquidityOff
+	processor, handler = restart(rollback, 105)
+	for height := int64(106); height < 120; height++ {
+		if height == 111 {
+			processor, handler = restart(config, 110)
+		}
+		block := upstreamBlock(height)
+		block.TickSnapshots = []*streamv1.PoolTickSnapshot{clSnapshot(height, sqrt, 3000, ticks)}
+		commit(handler, block)
+		assertUpstream(processor, height)
+		if seeder.calls != 1 {
+			t.Fatalf("RPC calls at %d = %d, want only the original seed", height, seeder.calls)
+		}
+		if height == 106 {
+			assertPendingInvalidation(false)
+			prices := store.Blocks(handlerChainID)[1].Prices
+			if quote := priceMap(prices)[usdx]; quote.Source != model.PriceSourceGraph || !quote.PriceUSD.Equal(decimal.NewFromInt(1)) {
+				t.Fatalf("block 106 did not restore the Curve quote: %+v", prices)
+			}
+			if countUnknownForToken(model.BlockOutput{Prices: prices}, usdx) != 0 {
+				t.Fatalf("block 106 emitted an invalidation alongside the recovered quote: %+v", prices)
+			}
+		}
+	}
+
+	seeder.err = errors.New("RPC unavailable during second cutover")
+	commit(handler, testBlock(120, 12*(120-105)))
+	if record, ok := processor.clamm.get(clPool); !ok || !record.Stale || record.SnapshotHeight != 119 {
+		t.Fatalf("second-range CLAMM = %+v, %t, want isolated block 119 snapshot", record, ok)
+	}
+	if pool, _ := processor.pools.get(clPool); pool.HasReserves || pool.HasDepth {
+		t.Fatalf("second-range CLAMM retained old depth: %+v", pool)
+	}
+	if _, ok := processor.balances.get(stablePool); ok {
+		t.Fatal("second-range Curve retained its hashless snapshot")
+	}
+	if read, ok := processor.pending.get(clPool); !ok || read.EnqueuedHeight != 120 || read.Attempts == 0 {
+		t.Fatalf("second-range CLAMM pending read = %+v, %t", read, ok)
+	}
+	if _, ok := processor.pending.get(stablePool); !ok || seeder.calls != 3 {
+		t.Fatalf("second-range reads: Curve queued = %t, total RPC calls = %d", ok, seeder.calls)
+	}
+	for _, token := range []string{meme, usdx} {
+		if quote, ok := processor.priceOf(token); ok {
+			t.Fatalf("second-range %s retained its legacy quote: %+v", token, quote)
+		}
+	}
+	assertPendingInvalidation(false)
+}
+
 func TestBalancePoolExpiryAndBackfillRejection(t *testing.T) {
 	ctx := context.Background()
 	const (
