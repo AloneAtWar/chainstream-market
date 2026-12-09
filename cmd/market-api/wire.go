@@ -10,7 +10,7 @@ import (
 	"github.com/AloneAtWar/chainstream-market/internal/app/api/data"
 	"github.com/AloneAtWar/chainstream-market/internal/app/api/server"
 	"github.com/AloneAtWar/chainstream-market/internal/app/api/service"
-	"github.com/go-kratos/kratos/v2"
+	"github.com/go-kratos/kratos/v3"
 	"github.com/google/wire"
 )
 

@@ -25,7 +25,7 @@ import (
 	evmsdkimpl "github.com/AloneAtWar/oh-my-blockchain/chain/evm/sdk/impl"
 	"github.com/AloneAtWar/oh-my-blockchain/chain/evm/sdk/multicall"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/go-kratos/kratos/v2/middleware"
+	"github.com/go-kratos/kratos/v3/middleware"
 
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/asset"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/contract/erc20"
@@ -90,7 +90,7 @@ func New(options Options) (*Client, error) {
 	}
 	sdk, err := evmsdkimpl.NewEvmSdk(evm.ChainType(options.ChainID), options.URL,
 		evmsdkimpl.WithHTTPClient(&http.Client{Timeout: timeout}),
-		evmsdkimpl.WithLogger(kratosLogger{logger: logger.With("component", "evmsdk")}),
+		evmsdkimpl.WithLogger(logger.With("component", "evmsdk")),
 		evmsdkimpl.WithMiddlewares(middlewares...),
 		evmsdkimpl.WithMethodBatching(evmsdkimpl.OpCallContract, options.BatchSize, options.BatchConcurrency),
 	)

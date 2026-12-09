@@ -31,7 +31,8 @@ func TestClientCountsRequestsAndFailures(t *testing.T) {
 	if _, err := client.Balances(ctx, Block{Height: 10, Hash: blockA}, []BalanceQuery{{Token: token, Holder: alice}}); err != nil {
 		t.Fatalf("Balances() error = %v", err)
 	}
-	// A node without the block's state answers with a call error.
+	// A node without the block's state fails the RPC batch with a retriable
+	// state-read error instead of returning an ok response.
 	if _, err := client.Balances(ctx, Block{Height: 10, Hash: missing}, []BalanceQuery{{Token: token, Holder: alice}}); err == nil {
 		t.Fatal("Balances() without state error = nil")
 	}
@@ -44,15 +45,14 @@ func TestClientCountsRequestsAndFailures(t *testing.T) {
 		t.Fatal("CallLatest() against a failing node error = nil")
 	}
 
-	if got := testutil.ToFloat64(okRequests); got != okBefore+2 {
-		t.Errorf("ok requests = %v, want %v", got, okBefore+2)
+	if got := testutil.ToFloat64(okRequests); got != okBefore+1 {
+		t.Errorf("ok requests = %v, want %v", got, okBefore+1)
 	}
-	// The SDK tries a failed request three times; every attempt is counted.
-	if got := testutil.ToFloat64(failedRequests); got != failedBefore+3 {
-		t.Errorf("failed requests = %v, want %v", got, failedBefore+3)
+	// The SDK tries each failed request three times (missing state + 502).
+	if got := testutil.ToFloat64(failedRequests); got != failedBefore+6 {
+		t.Errorf("failed requests = %v, want %v", got, failedBefore+6)
 	}
-	// Three failed attempts plus the call without state.
-	if got := testutil.ToFloat64(failures); got != failuresBefore+4 {
-		t.Errorf("failures = %v, want %v", got, failuresBefore+4)
+	if got := testutil.ToFloat64(failures); got != failuresBefore+6 {
+		t.Errorf("failures = %v, want %v", got, failuresBefore+6)
 	}
 }

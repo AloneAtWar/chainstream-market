@@ -13,8 +13,8 @@ import (
 	"syscall"
 
 	"github.com/AloneAtWar/chainstream-market/internal/app/rankings/conf"
-	"github.com/go-kratos/kratos/v2"
-	"github.com/go-kratos/kratos/v2/transport"
+	"github.com/go-kratos/kratos/v3"
+	"github.com/go-kratos/kratos/v3/transport"
 )
 
 // Name is the service name.

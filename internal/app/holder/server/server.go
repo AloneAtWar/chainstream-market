@@ -14,7 +14,7 @@ import (
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/rpc"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/source"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/transport"
-	kratostransport "github.com/go-kratos/kratos/v2/transport"
+	kratostransport "github.com/go-kratos/kratos/v3/transport"
 	"github.com/google/wire"
 )
 
