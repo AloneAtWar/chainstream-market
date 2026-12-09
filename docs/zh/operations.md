@@ -82,7 +82,7 @@ make down    # 停止，保留数据；make clean 同时删除数据卷
 
 ## 4. 开发与测试指南
 
-需要 Go 1.26.10 和 Buf。
+需要 Go 1.26.11 和 Buf。
 
 ```sh
 make generate   # 重新生成配置 proto、abigen 绑定、wire_gen.go 和 proto/stream/v1，并 tidy 两个模块

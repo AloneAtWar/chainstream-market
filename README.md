@@ -544,7 +544,7 @@ The config file may read the environment: `${NAME}` is replaced by the variable,
 
 ## Development
 
-Requires Go 1.26.10 and Buf.
+Requires Go 1.26.11 and Buf.
 
 ```sh
 make generate   # regenerate the config protos, the abigen bindings, wire_gen.go and proto/stream/v1, and tidy both modules

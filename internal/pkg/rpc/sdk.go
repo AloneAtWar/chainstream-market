@@ -3,15 +3,12 @@ package rpc
 import (
 	"context"
 	"errors"
-	"fmt"
-	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/middleware"
+	"github.com/go-kratos/kratos/v3/middleware"
 
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/metrics"
 )
@@ -64,34 +61,4 @@ func requestMetrics(chain string) middleware.Middleware {
 			return reply, err
 		}
 	}
-}
-
-// kratosLogger sends the SDK's Kratos logs to slog.
-type kratosLogger struct{ logger *slog.Logger }
-
-func (adapter kratosLogger) Log(level log.Level, keyvals ...any) error {
-	message := ""
-	attrs := make([]any, 0, len(keyvals))
-	for index := 0; index+1 < len(keyvals); index += 2 {
-		if keyvals[index] == log.DefaultMessageKey {
-			message = fmt.Sprint(keyvals[index+1])
-			continue
-		}
-		attrs = append(attrs, fmt.Sprint(keyvals[index]), keyvals[index+1])
-	}
-	adapter.logger.Log(context.Background(), slogLevel(level), message, attrs...)
-	return nil
-}
-
-func slogLevel(level log.Level) slog.Level {
-	switch level {
-	case log.LevelDebug:
-		return slog.LevelDebug
-	case log.LevelWarn:
-		return slog.LevelWarn
-	case log.LevelError, log.LevelFatal:
-		return slog.LevelError
-	case log.LevelInfo:
-	}
-	return slog.LevelInfo
 }

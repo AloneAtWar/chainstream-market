@@ -11,7 +11,7 @@ import (
 	"github.com/AloneAtWar/chainstream-market/internal/app/rankings/conf"
 	"github.com/AloneAtWar/chainstream-market/internal/app/rankings/data"
 	"github.com/AloneAtWar/chainstream-market/internal/app/rankings/server"
-	"github.com/go-kratos/kratos/v2"
+	"github.com/go-kratos/kratos/v3"
 	"log/slog"
 )
 
