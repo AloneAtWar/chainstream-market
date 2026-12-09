@@ -3,18 +3,24 @@ package biz
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/AloneAtWar/chainstream-market/internal/pkg/model"
 	"github.com/AloneAtWar/chainstream-market/internal/pkg/rpc"
+	streamv1 "github.com/AloneAtWar/chainstream-market/proto/stream/v1"
+	"github.com/AloneAtWar/oh-my-blockchain/chain/evm"
 	uniswapv3 "github.com/AloneAtWar/oh-my-blockchain/chain/evm/feature/dex/protocol/uniswap/v3"
 	evmsdk "github.com/AloneAtWar/oh-my-blockchain/chain/evm/sdk"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 func TestStampBlockHashClearsTheHeightOnEveryCall(t *testing.T) {
@@ -249,5 +255,359 @@ func TestV3SuccessfulReadCountsHeadPoolKeySlot0AndBitmapCalls(t *testing.T) {
 	}
 	if read.Height != 100 || read.Hash != node.hash || read.Fee != 3000 {
 		t.Fatalf("successful read = %+v", read)
+	}
+}
+
+const (
+	seedTestAddress = "0x6666666666666666666666666666666666666666"
+	seedTestCoin0   = "0x7777777777777777777777777777777777777777"
+	seedTestCoin1   = "0x8888888888888888888888888888888888888888"
+)
+
+type seedRPCFixture struct {
+	mu             sync.Mutex
+	height         int64
+	results        map[string][]byte
+	batches        [][]string
+	firstSelector  string
+	firstCalls     int
+	headMoves      int
+	driftAttempts  int
+	movedInAttempt bool
+	tron           bool
+	unpinned       []string
+}
+
+func (f *seedRPCFixture) client(t *testing.T, chain evm.ChainType) *rpc.Client {
+	t.Helper()
+	f.height = 100
+	f.tron = chain == evm.TRON
+	server := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(server.Close)
+	client, err := rpc.New(rpc.Options{URL: server.URL, ChainID: uint64(chain), BatchSize: 1000, BatchConcurrency: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func (f *seedRPCFixture) serve(writer http.ResponseWriter, request *http.Request) {
+	var calls []v3RPCCall
+	if err := json.NewDecoder(request.Body).Decode(&calls); err != nil {
+		http.Error(writer, err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	responses := make([]map[string]any, len(calls))
+	var batch []string
+	for i, call := range calls {
+		reply := map[string]any{"jsonrpc": "2.0", "id": call.ID}
+		switch call.Method {
+		case "eth_getBlockByNumber":
+			reply["result"] = map[string]any{
+				"number": hexutil.EncodeUint64(uint64(f.height)), "hash": seedTestHash(f.height),
+				"timestamp": "0x1", "parentHash": seedTestHash(f.height - 1),
+				"gasUsed": "0x0", "gasLimit": "0x0", "transactions": []any{},
+			}
+		case "eth_call":
+			var target struct {
+				Data string `json:"data"`
+			}
+			if len(call.Params) < 2 || json.Unmarshal(call.Params[0], &target) != nil || len(target.Data) < 10 {
+				http.Error(writer, "invalid eth_call", http.StatusBadRequest)
+				return
+			}
+			if f.tron {
+				if string(call.Params[1]) != `"latest"` {
+					f.unpinned = append(f.unpinned, string(call.Params[1]))
+				}
+			} else {
+				var point struct {
+					BlockHash string `json:"blockHash"`
+				}
+				if json.Unmarshal(call.Params[1], &point) != nil || point.BlockHash != seedTestHash(100) {
+					f.unpinned = append(f.unpinned, string(call.Params[1]))
+				}
+			}
+			selector := target.Data[:10]
+			batch = append(batch, selector)
+			if selector == f.firstSelector {
+				f.firstCalls++
+				f.movedInAttempt = false
+			}
+			if selector == seedSelector("tickBitmap(int16)") && !f.movedInAttempt && f.headMoves < f.driftAttempts {
+				f.height++
+				f.headMoves++
+				f.movedInAttempt = true
+			}
+			if result, ok := f.results[selector]; ok {
+				reply["result"] = hexutil.Encode(result)
+			} else {
+				reply["error"] = map[string]any{"code": 3, "message": "execution reverted"}
+			}
+		default:
+			reply["error"] = map[string]any{"code": -32601, "message": "method not found"}
+		}
+		responses[i] = reply
+	}
+	if len(batch) > 0 {
+		f.batches = append(f.batches, batch)
+	}
+	writer.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(writer).Encode(responses)
+}
+
+func seedTestHash(height int64) string {
+	return common.BigToHash(big.NewInt(height)).Hex()
+}
+
+func seedSelector(signature string) string {
+	return hexutil.Encode(crypto.Keccak256([]byte(signature))[:4])
+}
+
+func seedWords(values ...int64) []byte {
+	var out []byte
+	for _, value := range values {
+		out = append(out, common.LeftPadBytes(big.NewInt(value).Bytes(), 32)...)
+	}
+	return out
+}
+
+func seedAddressWord(address string) []byte {
+	return common.LeftPadBytes(common.HexToAddress(address).Bytes(), 32)
+}
+
+func seedCoinWords() []byte {
+	return append(seedAddressWord(seedTestCoin0), seedAddressWord(seedTestCoin1)...)
+}
+
+func seedResults(methods map[string][]byte) map[string][]byte {
+	results := make(map[string][]byte, len(methods))
+	for method, result := range methods {
+		results[seedSelector(method)] = result
+	}
+	return results
+}
+
+func seedSqrtWord() []byte {
+	return common.LeftPadBytes(new(big.Int).Lsh(big.NewInt(1), 96).Bytes(), 32)
+}
+
+func seedV3Fixture(pancake bool) map[string][]byte {
+	slot0 := append(seedSqrtWord(), seedWords(0, 0, 0, 0, 0, 1)...)
+	if pancake {
+		slot0 = append(seedSqrtWord(), seedWords(0, 0, 0, 0, 1<<16, 1)...)
+	}
+	return seedResults(map[string][]byte{
+		"factory()":         seedAddressWord(seedTestAddress),
+		"token0()":          seedAddressWord(seedTestCoin0),
+		"token1()":          seedAddressWord(seedTestCoin1),
+		"fee()":             seedWords(3000),
+		"tickSpacing()":     seedWords(60),
+		"slot0()":           slot0,
+		"tickBitmap(int16)": seedWords(0),
+	})
+}
+
+func seedBalancerV3Data() []byte {
+	coins := append(seedWords(2), seedCoinWords()...)
+	tokenInfo := seedWords(2, 0, 0, 0, 0, 0, 0)
+	balances := seedWords(2, 10_000, 20_000)
+	rates := seedWords(2, 1_000_000_000_000_000_000, 1_000_000_000_000_000_000)
+	scaling := seedWords(2, 1, 1)
+	fields := [][]byte{coins, tokenInfo, balances, balances, rates, scaling}
+	data := seedWords(32, 0)
+	offset := 7 * 32
+	for _, field := range fields {
+		data = append(data, seedWords(int64(offset))...)
+		offset += len(field)
+	}
+	for _, field := range fields {
+		data = append(data, field...)
+	}
+	return data
+}
+
+func TestMultiProtocolSeederPinsAllRounds(t *testing.T) {
+	uniswapKey := append(seedCoinWords(), seedWords(3000, 60, 0)...)
+	pancakeKey := append(seedCoinWords(), seedWords(0)...)
+	pancakeKey = append(pancakeKey, seedAddressWord("0xa0ffb9c1ce1fe56963b0321b32e7a0302114058b")...)
+	pancakeKey = append(pancakeKey, seedWords(3000, 60<<16)...)
+	v4slot := append(seedSqrtWord(), seedWords(0, 0, 3000)...)
+	poolID := "0x" + strings.Repeat("a", 64)
+	tests := []struct {
+		protocol string
+		chain    evm.ChainType
+		id       string
+		results  map[string][]byte
+		first    string
+		last     string
+	}{
+		{protocolUniswapV4, evm.Ethereum, poolID, seedResults(map[string][]byte{
+			"poolKeys(bytes25)": uniswapKey, "getSlot0(bytes32)": v4slot, "getTickBitmap(bytes32,int16)": seedWords(0),
+		}), "poolKeys(bytes25)", "getTickBitmap(bytes32,int16)"},
+		{protocolPancakeswapV4, evm.BNBChain, poolID, seedResults(map[string][]byte{
+			"poolIdToPoolKey(bytes32)": pancakeKey, "getSlot0(bytes32)": v4slot, "getPoolBitmapInfo(bytes32,int16)": seedWords(0),
+		}), "poolIdToPoolKey(bytes32)", "getPoolBitmapInfo(bytes32,int16)"},
+		{protocolPancakeswapV3, evm.BNBChain, seedTestAddress, seedV3Fixture(true), "factory()", "tickBitmap(int16)"},
+		{protocolCurveTwoCryptoNG, evm.Ethereum, seedTestAddress, seedResults(map[string][]byte{
+			"get_coins(address)": seedCoinWords(), "balances(uint256)": seedWords(1_000_000_000),
+			"fee()": seedWords(4_000_000), "get_dy(uint256,uint256,uint256)": seedWords(100),
+		}), "get_coins(address)", "get_dy(uint256,uint256,uint256)"},
+		{protocolBalancerV2, evm.Ethereum, seedTestAddress + strings.Repeat("0", 24), seedResults(map[string][]byte{
+			"getPool(bytes32)":       append(seedAddressWord(seedTestAddress), seedWords(0)...),
+			"getPoolTokens(bytes32)": append(append(seedWords(96, 192, 100, 2), seedCoinWords()...), seedWords(2, 10_000, 20_000)...),
+			"getNormalizedWeights()": seedWords(32, 2, 500_000_000_000_000_000, 500_000_000_000_000_000),
+		}), "getPool(bytes32)", "getNormalizedWeights()"},
+		{protocolBalancerV3, evm.Ethereum, seedTestAddress, seedResults(map[string][]byte{
+			"isPoolRegistered(address)": seedWords(1),
+			"getPoolTokens(address)":    append(seedWords(32, 2), seedCoinWords()...),
+			"getPoolData(address)":      seedBalancerV3Data(),
+			"getNormalizedWeights()":    seedWords(32, 2, 500_000_000_000_000_000, 500_000_000_000_000_000),
+		}), "isPoolRegistered(address)", "getPoolData(address)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.protocol, func(t *testing.T) {
+			node := &seedRPCFixture{results: tc.results}
+			seeder := NewV3Seeder(node.client(t, tc.chain))
+			pool := PoolSeed{PoolID: tc.id, Protocol: tc.protocol, LadderIntervalBlocks: 10}
+			read, err := seeder.Read(t.Context(), pool, -1)
+			if err != nil || read.Hash != seedTestHash(100) || read.Protocol != tc.protocol || read.Meta == nil {
+				t.Fatalf("seed at pinned head = %+v, %v", read, err)
+			}
+			node.mu.Lock()
+			firstRound, lastRound := -1, -1
+			for i, batch := range node.batches {
+				for _, selector := range batch {
+					switch selector {
+					case seedSelector(tc.first):
+						firstRound = i
+					case seedSelector(tc.last):
+						lastRound = i
+					}
+				}
+			}
+			unpinned := append([]string(nil), node.unpinned...)
+			node.mu.Unlock()
+			if len(unpinned) > 0 || firstRound < 0 || lastRound <= firstRound {
+				t.Fatalf("static round %d, later round %d, unpinned requests %v", firstRound, lastRound, unpinned)
+			}
+
+			limited := &seedRPCFixture{results: tc.results}
+			seeder = NewV3Seeder(limited.client(t, tc.chain))
+			deferred, err := seeder.Read(t.Context(), pool, read.Calls-1)
+			if !errors.Is(err, ErrDefer) || deferred.Calls >= read.Calls || deferred.Meta != nil || deferred.Balance != nil {
+				t.Fatalf("limited read = %+v, %v, full read cost %d", deferred, err, read.Calls)
+			}
+		})
+	}
+}
+
+func TestTronSeederRetriesAfterRoundTwoAndFailsOpenOnExhaustion(t *testing.T) {
+	for _, tries := range []int{1, 3} {
+		node := &seedRPCFixture{
+			results: seedV3Fixture(false), firstSelector: seedSelector("factory()"), driftAttempts: tries,
+		}
+		seeder := NewV3Seeder(node.client(t, evm.TRON))
+		if tries == 1 {
+			read, err := seeder.Read(t.Context(), PoolSeed{PoolID: seedTestAddress}, -1)
+			words, wordsErr := BitmapWords(60)
+			if err != nil || wordsErr != nil || read.Height != 101 || read.Hash != seedTestHash(101) || read.Calls != 6+words {
+				t.Fatalf("accepted TRON read = %+v, %v, want height 101 and %d calls", read, err, 6+words)
+			}
+		} else {
+			p := newTestProcessor(t)
+			useLiquidity(t, p, LiquidityConfig{Mode: LiquidityActive, CutoverHeight: 100, Seeder: seeder})
+			block := testBlock(100, 0, clSwap(seedTestAddress, clSqrtAt(0), "100", "0"))
+			block.BlockHash = seedTestHash(100)
+			if _, err := p.Apply(t.Context(), block); err != nil {
+				t.Fatal(err)
+			}
+			pending, ok := p.pending.get(seedTestAddress)
+			if !ok || pending.Attempts != 1 || len(p.poolMeta.values) != 0 || len(p.clamm.values) != 0 || len(p.pendingFuture) != 0 {
+				t.Fatalf("unstable read installed state or lost retry: %+v, %t", pending, ok)
+			}
+		}
+		node.mu.Lock()
+		firstCalls, headMoves := node.firstCalls, node.headMoves
+		unpinned := append([]string(nil), node.unpinned...)
+		node.mu.Unlock()
+		if firstCalls != min(tries+1, 3) || headMoves != tries || len(unpinned) > 0 {
+			t.Fatalf("TRON attempts = %d, head moves = %d, unexpected block arguments = %v", firstCalls, headMoves, unpinned)
+		}
+	}
+}
+
+func TestCurveHintVerifiesPricingMetadataAndUsesReadHeightForLadders(t *testing.T) {
+	node := &seedRPCFixture{results: seedResults(map[string][]byte{
+		"get_coins(address)": seedCoinWords(), "balances(uint256)": seedWords(1_000_000_000),
+		"fee()": seedWords(4_000_000), "get_dy(uint256,uint256,uint256)": seedWords(100),
+	})}
+	seeder := NewV3Seeder(node.client(t, evm.Ethereum))
+	p := newTestProcessor(t)
+	const id = "curve-hint-id"
+	hints := &stubHintStore{hints: map[string]PoolHint{id: {
+		PoolID: id, PoolAddress: seedTestAddress, Protocol: protocolCurveTwoCryptoNG,
+		Metadata: []byte(`{"Meta": true, "UnderlyingTokens": ["0xorphan"]}`),
+	}}}
+	useLiquidity(t, p, LiquidityConfig{Mode: LiquidityActive, Seeder: seeder, PoolHints: hints, ChainID: 1,
+		LadderIntervalBlocks: 10, Ranges: []HeightRange{{Protocol: protocolCurveTwoCryptoNG, From: 80}}})
+	old := balanceTestRead(id, protocolCurveTwoCryptoNG, 90, seedTestHash(90))
+	old.Balance.LadderHeight = 90
+	p.balances.set(90, id, *old.Balance)
+	b := testBlock(99, 0)
+	b.BalancePoolsTouched = []*streamv1.TouchedPool{{PoolId: id, Protocol: protocolCurveTwoCryptoNG}}
+	if _, err := p.Apply(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.poolMeta.values) != 0 || len(p.pendingFuture[100]) != 1 {
+		t.Fatal("expected an on-chain read parked for height 100")
+	}
+	canonical := testBlock(100, 12)
+	canonical.BlockHash = seedTestHash(100)
+	if _, err := p.Apply(t.Context(), canonical); err != nil {
+		t.Fatal(err)
+	}
+	meta, ok := p.poolMeta.get(id)
+	balance, hasBalance := p.balances.get(id)
+	if !ok || !hasBalance || meta.PoolAddress != seedTestAddress || meta.SnapshotHash != seedTestHash(100) ||
+		len(meta.Tokens) != 2 || meta.Tokens[0] != seedTestCoin0 || meta.Tokens[1] != seedTestCoin1 || meta.Metapool ||
+		strings.Contains(string(meta.Metadata), "0xorphan") || !slices.Equal(meta.BaseTokens, meta.Tokens) ||
+		balance.Curve != model.CurveCrypto || balance.LadderHeight != 100 || len(balance.Ladders) == 0 {
+		t.Fatalf("installed meta = %+v, balance = %+v", meta, balance)
+	}
+}
+
+func TestDeterministicSeedingFailuresLeaveCircuitAvailable(t *testing.T) {
+	node := newV3RPCNode(t, false)
+	seeder := NewV3Seeder(node.client(t))
+	for _, protocol := range []string{protocolUniswapV4, protocolCurve, "suncurve"} {
+		_, err := seeder.Read(t.Context(), PoolSeed{PoolID: node.pool, Protocol: protocol}, 256)
+		if !errors.Is(err, errDeterministicSeed) || isCircuitTrippingError(err) {
+			t.Fatalf("%s error = %v, want deterministic failure", protocol, err)
+		}
+	}
+	if ethCalls, _ := node.counts(); ethCalls != 0 {
+		t.Fatalf("deterministic rejects sent %d calls", ethCalls)
+	}
+	p := newTestProcessor(t)
+	useLiquidity(t, p, LiquidityConfig{Mode: LiquidityActive, Seeder: seeder, Ranges: []HeightRange{{From: 100}}})
+	b := testBlock(100, 0, clSwap(node.pool, clSqrtAt(0), "100", "0"))
+	b.BlockHash = node.hash
+	for _, id := range []string{"0xmissing-a", "0xmissing-b", "0xmissing-c"} {
+		b.BalancePoolsTouched = append(b.BalancePoolsTouched, &streamv1.TouchedPool{PoolId: id, Protocol: protocolCurve})
+	}
+	if _, err := p.Apply(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	if record, ok := p.clamm.get(node.pool); !ok || record.SnapshotHash != node.hash || p.circuitFailures != 0 || p.circuitOpenUntil != 0 {
+		t.Fatalf("healthy pool could not seed: record %+v, circuit failures %d", record, p.circuitFailures)
+	}
+	for _, pool := range b.BalancePoolsTouched {
+		read, ok := p.pending.get(pool.PoolId)
+		if !ok || read.Attempts != 1 || read.NextRetryHeight != 102 {
+			t.Fatalf("deterministic failure did not back off: %+v", read)
+		}
 	}
 }

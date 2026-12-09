@@ -32,7 +32,8 @@ type lateTrade struct {
 	Waiting []string
 	// Prices are the USD closing prices at Height of the trade's priced
 	// tokens, so a replayed trade is valued as of its own block.
-	Prices map[string]decimal.Decimal `json:",omitempty"`
+	Prices       map[string]decimal.Decimal `json:",omitempty"`
+	ExpiresAfter map[string]int64           `json:",omitempty"`
 }
 
 // readyTrade is a held or backfilled trade whose tokens all have decimals
@@ -113,6 +114,12 @@ func (processor *Processor) hold(height, blockTime int64, source *streamv1.Trade
 		}
 		if price, ok := processor.priceOf(token); ok {
 			held.Prices[token] = price.USD
+			if price.ExpiresAfter > 0 {
+				if held.ExpiresAfter == nil {
+					held.ExpiresAfter = make(map[string]int64)
+				}
+				held.ExpiresAfter[token] = price.ExpiresAfter
+			}
 		}
 	}
 	if len(held.Waiting) == 0 {

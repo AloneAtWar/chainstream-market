@@ -38,6 +38,26 @@ func TestStateStore(t *testing.T) {
 	biztest.StateStore(t, openTestState(t))
 }
 
+func TestLookupPoolHint(t *testing.T) {
+	ctx := t.Context()
+	store := openTestState(t)
+	hints := NewPoolHintStore(store)
+	const id = "0x1234567890123456789012345678901234567890"
+	err := store.db.Exec(`INSERT INTO registry_pools
+		(chain_id, pool_id, protocol, dex_address, tokens, created, source_height, source_time, metadata, first_height, updated_height)
+		VALUES (1, ?, 'curve', '0xregistry', ARRAY['0xtoken'], true, 10, 11, '{"Meta":true}'::jsonb, 10, 10)`, id).Error
+	if err != nil {
+		t.Fatal(err)
+	}
+	hint, ok, err := hints.LookupPoolHint(ctx, 1, id)
+	if err != nil || !ok || hint.PoolID != id || hint.PoolAddress != id || hint.Protocol != "curve" || hint.DexAddress != "0xregistry" {
+		t.Fatalf("LookupPoolHint = %+v, %t, %v", hint, ok, err)
+	}
+	if _, ok, err := hints.LookupPoolHint(ctx, 2, id); ok || err != nil {
+		t.Fatalf("LookupPoolHint for other chain = %t, %v", ok, err)
+	}
+}
+
 func TestCheckpointRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	store := openTestState(t)

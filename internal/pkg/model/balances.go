@@ -25,11 +25,15 @@ const (
 // 所有整数都是原始单位的十进制字符串；凡是设置了的切片，下标都与 Tokens 一一对应。
 // 费率、权重、汇率都以 1e18 缩放；Ladders 只在 crypto 池上有，新快照没带时沿用上一次的。
 type BalancePool struct {
-	Protocol       string   `json:"protocol"`
-	PoolAddress    string   `json:"pool_address,omitempty"`
-	SnapshotHeight int64    `json:"snapshot_height"`
-	Tokens         []string `json:"tokens"`
-	Balances       []string `json:"balances"`
+	Protocol       string `json:"protocol"`
+	PoolAddress    string `json:"pool_address,omitempty"`
+	SnapshotHeight int64  `json:"snapshot_height"`
+	// SnapshotHash is the block hash of that read. Empty means the snapshot
+	// came from the upstream path and has no canonical-chain evidence.
+	// SnapshotHash 是读点区块哈希。空字符串表示上游旧快照，没有规范链证据。
+	SnapshotHash string   `json:"snapshot_hash,omitempty"`
+	Tokens       []string `json:"tokens"`
+	Balances     []string `json:"balances"`
 	// Curve is CurveWeighted, CurveStable, CurveCrypto or CurveUnknown; Reason
 	// says why a pool is unknown.
 	Curve  string `json:"curve"`

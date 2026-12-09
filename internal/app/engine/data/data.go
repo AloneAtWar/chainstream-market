@@ -23,7 +23,7 @@ import (
 )
 
 // ProviderSet is the data-layer provider set.
-var ProviderSet = wire.NewSet(source.NewSources, NewOutput, NewState, NewHistory, NewPublisher)
+var ProviderSet = wire.NewSet(source.NewSources, NewOutput, NewState, NewPoolHintStore, NewHistory, NewPublisher)
 
 // NewOutput opens the output store storage.driver names. In ClickHouse it
 // creates the market tables if needed and applies the retention to them.

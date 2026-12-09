@@ -187,7 +187,12 @@ func (catalog Catalog) QuotePriority(token string) (int, bool) {
 	return rank, ok
 }
 
-// Normalize lowercases address and trims its spaces.
+// Normalize lowercases EVM hex addresses and test identifiers while keeping
+// case-sensitive TRON base58 addresses (T..., 34 chars) intact.
 func Normalize(address string) string {
-	return strings.ToLower(strings.TrimSpace(address))
+	address = strings.TrimSpace(address)
+	if len(address) == 34 && address[0] == 'T' {
+		return address
+	}
+	return strings.ToLower(address)
 }

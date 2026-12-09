@@ -41,15 +41,19 @@ var wad = new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
 func (processor *Processor) applyBalances(height int64, block *streamv1.BlockEvent, touched map[string]struct{}) {
 	for _, snapshot := range block.GetPoolBalances() {
 		id := normalize(snapshot.GetPoolId())
+		proto := normalize(snapshot.GetProtocol())
+		if id == "" || processor.suppressUpstream(proto, height) {
+			continue
+		}
 		tokens := make([]string, len(snapshot.GetTokens()))
 		for index, token := range snapshot.GetTokens() {
 			tokens[index] = normalize(token)
 		}
-		if id == "" || len(tokens) < 2 || len(snapshot.GetBalances()) != len(tokens) {
+		if len(tokens) < 2 || len(snapshot.GetBalances()) != len(tokens) {
 			continue
 		}
 		record := model.BalancePool{
-			Protocol: snapshot.GetProtocol(), PoolAddress: normalize(snapshot.GetPoolAddress()),
+			Protocol: proto, PoolAddress: normalize(snapshot.GetPoolAddress()),
 			SnapshotHeight: snapshot.GetSnapshotHeight(), Tokens: tokens,
 			Balances: slices.Clone(snapshot.GetBalances()), Curve: snapshot.GetCurve(), Reason: snapshot.GetReason(),
 			Fee: snapshot.GetFee(), DynamicFee: snapshot.GetDynamicFee(), Weights: slices.Clone(snapshot.GetWeights()),
@@ -80,6 +84,9 @@ func (processor *Processor) applyBalances(height int64, block *streamv1.BlockEve
 		processor.balances.set(height, id, record)
 		delete(processor.balanceEdges, id)
 		processor.indexBalancePool(id, record)
+		if processor.liquidity.Mode == LiquidityShadow && isBalanceProtocol(record.Protocol) {
+			processor.enqueueRead(height, id, record.Protocol, "shadow")
+		}
 		for _, token := range record.Tokens {
 			touched[processor.options.Catalog.Canonical(token)] = struct{}{}
 		}
@@ -116,7 +123,12 @@ func (processor *Processor) indexBalancePool(id string, record model.BalancePool
 // 却读自被回滚区块的快照），池子等下一次快照再参与定价。
 func (processor *Processor) dropRevertedBalances(rollbackTo int64) {
 	for _, id := range slices.Sorted(maps.Keys(processor.balances.values)) {
-		if processor.balances.values[id].SnapshotHeight > rollbackTo {
+		record := processor.balances.values[id]
+		if record.SnapshotHeight > rollbackTo {
+			if processor.activeAt(record.Protocol, rollbackTo) {
+				processor.dropPoolPrices(rollbackTo, id)
+				processor.enqueueRead(rollbackTo, id, record.Protocol, "stale")
+			}
 			processor.balances.remove(rollbackTo, id)
 		}
 	}
@@ -338,6 +350,10 @@ func (processor *Processor) derivedQuote(height int64, token string) (tokenPrice
 		if !ok {
 			continue
 		}
+		poolExpiry := processor.balancePoolExpiry(record, false)
+		if poolExpiry > 0 && height > poolExpiry {
+			continue
+		}
 		for _, derived := range record.Derived {
 			if processor.options.Catalog.Canonical(derived.Token) != token {
 				continue
@@ -373,7 +389,7 @@ func (processor *Processor) derivedQuote(height int64, token string) (tokenPrice
 			}
 			best = tokenPrice{
 				USD: usd, Hops: cheapest.Hops + 1, Via: via, Pool: id, LiquidityUSD: liquidity, Height: height,
-				ExpiresAfter: cheapest.ExpiresAfter,
+				ExpiresAfter: minPositive(poolExpiry, cheapest.ExpiresAfter),
 			}
 			found = true
 		}
@@ -389,6 +405,10 @@ func (processor *Processor) balanceQuote(height int64, token string, best quoteC
 	for _, id := range processor.tokenBalancePools[token] {
 		record, ok := processor.balances.get(id)
 		if !ok {
+			continue
+		}
+		poolExpiry := processor.balancePoolExpiry(record, record.Curve == model.CurveCrypto)
+		if poolExpiry > 0 && height > poolExpiry {
 			continue
 		}
 		for position, member := range record.Tokens {
@@ -418,7 +438,8 @@ func (processor *Processor) balanceQuote(height int64, token string, best quoteC
 				}
 				candidate := quoteCandidate{price: tokenPrice{
 					USD: relative.Mul(counterpart.USD).Round(precision), Hops: counterpart.Hops + 1,
-					Via: counterToken, Pool: id, LiquidityUSD: liquidity, Height: height, ExpiresAfter: counterpart.ExpiresAfter,
+					Via: counterToken, Pool: id, LiquidityUSD: liquidity, Height: height,
+					ExpiresAfter: minPositive(poolExpiry, counterpart.ExpiresAfter),
 				}}
 				if edge := processor.edge(id, record, position, other); edge.hasDepth {
 					candidate.depthUSD, candidate.hasDepth = edge.depth.Mul(counterpart.USD).Round(precision), true
@@ -513,4 +534,26 @@ func at(values []string, index int) string {
 		return ""
 	}
 	return values[index]
+}
+
+// minPositive returns the smallest strictly positive value, or 0 when none are positive.
+func minPositive(values ...int64) int64 {
+	var best int64
+	for _, value := range values {
+		if value > 0 && (best == 0 || value < best) {
+			best = value
+		}
+	}
+	return best
+}
+
+func (processor *Processor) balancePoolExpiry(record model.BalancePool, withLadder bool) int64 {
+	var snapshotExpiry, ladderExpiry int64
+	if processor.liquidity.MaxSnapshotAge > 0 && record.SnapshotHeight > 0 {
+		snapshotExpiry = record.SnapshotHeight + processor.liquidity.MaxSnapshotAge
+	}
+	if withLadder && processor.liquidity.MaxLadderAge > 0 && record.LadderHeight > 0 {
+		ladderExpiry = record.LadderHeight + processor.liquidity.MaxLadderAge
+	}
+	return minPositive(snapshotExpiry, ladderExpiry)
 }
